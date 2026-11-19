@@ -1,0 +1,18 @@
+# Caddy site for the openBullet relay. Replace relay.example.com with your domain.
+# Caddy obtains and renews the certificate itself; ports 80 and 443 must reach this machine.
+relay.example.com {
+	handle /v2/hub {
+		reverse_proxy 127.0.0.1:9000 {
+			# Overwrite, never pass through, the client address the relay uses for rate limits.
+			header_up X-Real-IP {remote_host}
+			# Keep open WebSocket connections alive across `systemctl reload caddy`.
+			stream_close_delay 24h
+		}
+	}
+	handle /health {
+		reverse_proxy 127.0.0.1:9000
+	}
+	handle {
+		respond 404
+	}
+}

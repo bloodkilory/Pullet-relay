@@ -1,0 +1,51 @@
+# systemd service for the openBullet relay. Install: see README, section 3.
+# If `command -v node` is not /usr/bin/node, change ExecStart to that path.
+[Unit]
+Description=openBullet relay
+Documentation=https://github.com/bloodkilory/openBullet-relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/openbullet-relay
+ExecStart=/usr/bin/node --max-old-space-size=256 index.js
+Environment=NODE_ENV=production
+Environment=HOST=127.0.0.1
+Environment=PORT=9000
+# The reverse proxy on this machine sets X-Real-IP; rate limits then count each real client address.
+Environment=HUB_TRUST_PROXY_LOOPBACK=1
+
+# A throwaway system user that can read the code and write nothing.
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivateUsers=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+MemoryMax=768M
+LimitNOFILE=65536
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

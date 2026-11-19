@@ -1,0 +1,21 @@
+{
+  "name": "openbullet-relay",
+  "version": "0.2.0",
+  "private": true,
+  "description": "The openBullet relay: connects openBullet devices across the internet without being able to read what they send.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bloodkilory/openBullet-relay.git"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "ws": "8.22.0"
+  }
+}
