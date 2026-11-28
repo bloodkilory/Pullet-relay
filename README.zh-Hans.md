@@ -1,11 +1,11 @@
-# openBullet 中继
+# Pullet 中继
 
 [English](README.md) · 简体中文 · [繁體中文](README.zh-Hant.md)
 
-在同一个网络里，openBullet 让设备直接互连。要跨互联网找到另一台设备，两边都要连到一个中继。openBullet 不替你运营中继：这个仓库就是中继本身，一个由你自己运行的小型 Node.js 服务。它在设备之间转发加密后的字节，自己读不到内容。
+在同一个网络里，Pullet 让设备直接互连。要跨互联网找到另一台设备，两边都要连到一个中继。Pullet 不替你运营中继：这个仓库就是中继本身，一个由你自己运行的小型 Node.js 服务。它在设备之间转发加密后的字节，自己读不到内容。
 
-- **无状态：** 不往磁盘写任何东西，重启后内存里的一切都会清空。
-- **小：** 服务端代码只有一个文件，只依赖 `ws`。
+- **默认无状态：** 不往磁盘写任何东西，重启后内存里的一切都会清空。唯一的例外是你自己开启的群文件暂存（见第 7 节）。
+- **小：** 服务端代码只有两个文件（`blobs.js` 是可选的文件暂存），只依赖 `ws`。
 - **MIT 许可：** 可以自由运行、修改和分享。
 
 ## 目录
@@ -36,7 +36,7 @@
 | | 谁在什么时候给谁发了多少字节 |
 | | 推送令牌（仅在配置了推送唤醒时，见第 7 节） |
 
-中继不写磁盘，只在启动时记一行日志。运行期间，内存里只放连接设备所需的东西：在线设备、配对码（10 分钟后失效）、限流计数；用了推送唤醒时，还有推送令牌和屏蔽名单。你是运营者，右边这些元数据会经过你自己控制的服务器。
+中继不写磁盘，只在启动时记一行日志。运行期间，内存里只放连接设备所需的东西：在线设备、配对码（10 分钟后失效）、限流计数；用了推送唤醒时，还有推送令牌和屏蔽名单。你是运营者，右边这些元数据会经过你自己控制的服务器。开启文件暂存（见第 7 节）后，中继还会保存在发送设备上加密过的群文件，到期删除；它读不到内容。
 
 ## 2. 准备条件
 
@@ -49,14 +49,14 @@
 ## 3. 先在自己电脑上试运行
 
 ```bash
-git clone https://github.com/bloodkilory/openBullet-relay.git
-cd openBullet-relay
+git clone https://github.com/bloodkilory/Pullet-relay.git
+cd Pullet-relay
 npm ci --omit=dev --ignore-scripts
 npm test
 npm start
 ```
 
-`npm start` 会输出 `openBullet Hub protocol 2 listening on 127.0.0.1:9000`。另开一个终端：
+`npm start` 会输出 `Pullet Hub protocol 2 listening on 127.0.0.1:9000`。另开一个终端：
 
 ```bash
 curl http://127.0.0.1:9000/health
@@ -79,7 +79,7 @@ command -v node  # 服务文件要用的路径，通常是 /usr/bin/node
 **4.2 获取代码。**
 
 ```bash
-sudo git clone https://github.com/bloodkilory/openBullet-relay.git /opt/openbullet-relay
+sudo git clone https://github.com/bloodkilory/Pullet-relay.git /opt/openbullet-relay
 cd /opt/openbullet-relay
 sudo npm ci --omit=dev --ignore-scripts
 ```
@@ -117,7 +117,8 @@ curl https://relay.example.com/health
 - 把 `/v2/hub` 上的 WebSocket 升级请求通过 HTTP/1.1 转给 `127.0.0.1:9000`；
 - 把 `X-Real-IP` 设成客户端的真实地址，并覆盖客户端自己带来的值；
 - 空闲连接至少保持一分钟（中继每 30 秒发一次心跳），并且不缓冲数据流；
-- 使用设备信任的证书。
+- 使用设备信任的证书；
+- 仅在开启文件暂存时：把 `/v2/blobs` 上的普通 HTTP 请求转给 `127.0.0.1:9000`，请求体上限至少 2 MB，读写超时至少两分钟。
 
 `X-Real-IP` 很重要，因为配对按来源地址限流。没有它，所有人在中继看来都是 `127.0.0.1`，共用一份额度，比如全体用户每分钟一共只能生成 20 个配对码。中继只在开启 `HUB_TRUST_PROXY_LOOPBACK=1`（服务文件里已经设好）时，读取来自本机的连接上的这个头。
 
@@ -143,9 +144,49 @@ curl https://relay.example.com/health
 | `HOST` | `127.0.0.1` | 监听地址。放在反向代理后面时保持本机回环地址。 |
 | `PORT` | `9000` | 监听端口。 |
 | `HUB_TRUST_PROXY_LOOPBACK` | 关闭 | 设为 `1` 时，对来自 `127.0.0.1` 或 `::1` 的连接，用 `X-Real-IP` 作为客户端地址。代理和中继在同一台机器上时需要开启。 |
-| `OPENBULLET_FCM_PROJECT_ID`、`OPENBULLET_FCM_CREDENTIALS` | 不设置 | 通过 Firebase 云消息唤醒 Android 设备。只对用同一个 Firebase 项目构建的 App 有效，官方 openBullet App 无法被自建中继唤醒。请两项都不设置。 |
+| `OPENBULLET_FCM_PROJECT_ID`、`OPENBULLET_FCM_CREDENTIALS` | 不设置 | 通过 Firebase 云消息唤醒 Android 设备。只对用同一个 Firebase 项目构建的 App 有效，官方 Pullet App 无法被自建中继唤醒。请两项都不设置。 |
 
 内存上限在服务文件里：`ExecStart` 中的 `--max-old-space-size`（JavaScript 堆，单位 MB），以及 `MemoryMax`。
+
+### 文件暂存（可选）
+
+不设置 `HUB_BLOB_DIR` 就不开启。开启后，有人往群里发文件时，只把**加密后的文件**上传一次，群成员的每台设备有空时各自下载；发送方传完就可以离线。不开启时，群文件照旧在设备之间直接发送。
+
+- 每个文件一把随机钥匙，在发送设备上按 1 MiB 分块用 AES-256-GCM 加密后才上传。钥匙和下载令牌只写在发送设备签名的群消息里，经设备之间的加密会话传给群成员，**中继拿不到钥匙，读不到文件**。
+- 文件被改、少块、换序或截断，接收设备解密时都会发现，解密后还会核对签名消息里的 SHA-256。中继只保存下载令牌的 SHA-256。
+- 中继能看到：哪台设备上传、密文大小、上传和到期时间、下载次数和下载方 IP；看不到文件名、内容、类型和群成员名单。运营者能删除或拒绝提供文件，这会让人下载不到，但影响不了保密和完整。
+
+开启方法：给服务一个可以写入的私有目录，并设置变量：
+
+```bash
+sudo systemctl edit openbullet-relay
+```
+
+```ini
+[Service]
+StateDirectory=openbullet-relay
+StateDirectoryMode=0700
+Environment=HUB_BLOB_DIR=/var/lib/openbullet-relay/blobs
+Environment=HUB_BLOB_ACCESS_CODE=<只告诉自己人的接入码>
+```
+
+然后给反向代理加上 `/v2/blobs` 这一段（在 `deploy/Caddyfile.example` 里，默认注释掉了），重新加载代理并重启中继。`/health` 的 `features` 里会多出 `"blobs"`。没加这条路由时，上传会失败，App 自动改为直接发送。
+
+| 变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `HUB_BLOB_DIR` | 不设置 | 暂存目录；不设置就不开启暂存。 |
+| `HUB_BLOB_RETENTION_HOURS` | `72` | 提交后保存多久，1–168 小时。 |
+| `HUB_BLOB_MAX_BYTES` | `2147483648` | 单个文件上限（2 GB）。 |
+| `HUB_BLOB_DEVICE_QUOTA_BYTES` | `5368709120` | 每台设备未到期文件合计上限（5 GB）。 |
+| `HUB_BLOB_TOTAL_BYTES` | `42949672960` | 全部文件合计上限（40 GB）。 |
+| `HUB_BLOB_DISK_WATERMARK` | `0.85` | 暂存目录所在磁盘用到这个比例就拒收新文件。 |
+| `HUB_BLOB_ACCESS_CODE` | 不设置 | 可选接入码。设了以后，App 要在“互联网设置”里填同一个码才能上传；下载不需要。 |
+
+能连上中继的设备都能登记，设备身份随手就能生成。**不设接入码时，任何人都能往你的中继存加密文件**，只受总量上限和磁盘水位约束（每台设备的上限挡不住不断换身份的人）。中继放在公网上时请设 `HUB_BLOB_ACCESS_CODE`，只告诉自己人：把地址写成 `wss://relay.example.com/v2/hub#code=接入码` 发给对方，粘贴到 App 的中继地址框即可（App 里也能复制带接入码的地址），他自己的其他设备会自动同步。超限、磁盘满或接入码不对时，中继明确拒收，App 改为直接发送。到期文件和 6 小时内没提交完的上传每 10 分钟清理一次；重启后中继按暂存目录重建索引。
+
+- 磁盘按“总量上限 ÷ 水位”规划：默认 40 GB 上限至少要留 50 GB 可用空间。
+- **不要备份暂存目录**：里面只有密文，备份只会让过期文件留得更久。
+- 磁盘使用与合规由运营者负责。文件是端到端加密的，你无法也无需查看内容。
 
 ## 8. 日常运维
 
@@ -230,14 +271,16 @@ sudo rm -r /opt/openbullet-relay
 
 ## 11. 工作原理
 
-- `GET /health` 返回 `{"status":"ok","service":"openbullet-hub","protocol":2,"features":["stateless"]}`。
+- `GET /health` 返回 `{"status":"ok","service":"openbullet-hub","protocol":2,"features":["stateless"]}`；开启文件暂存时，`features` 里多一项 `"blobs"`。
 - `/v2/hub` 是 WebSocket。设备用自己的 Ed25519 私钥签名中继给出的挑战来证明身份，设备 ID 是公钥的 SHA-256。之后中继负责发放和兑换配对码、告知哪些设备在线，并按额度流控转发数据流的字节。
 - 每个数据流里，两台设备之间跑的是 TLS 1.3，使用固定的自签名证书指纹，并互相校验设备签名。中继始终拿不到这些密钥。
 
-协议以 `index.js` 和 `test/` 里的测试为准。
+- 开启文件暂存时，`/v2/blobs` 接收已登记设备分块上传的密文，提交后凭下载令牌提供下载，到期删除（`blobs.js`）。
+
+协议以 `index.js`、`blobs.js` 和 `test/` 里的测试为准。
 
 ## 12. 安全与许可
 
 发现安全问题，请发邮件到 openbullet.official@gmail.com 私下报告，不要公开提 issue。
 
-中继以 [MIT 许可证](LICENSE)发布。openBullet App 是单独的软件，不在此许可范围内。
+中继以 [MIT 许可证](LICENSE)发布。Pullet App 是单独的软件，不在此许可范围内。

@@ -10,7 +10,7 @@ const STREAM_ID = /^[a-f0-9]{32}$/;
 const SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
-function createHub({ trustProxyLoopback = false, duplicateProbeMs = 4_000, sendWake } = {}) {
+function createHub({ trustProxyLoopback = false, duplicateProbeMs = 4_000, sendWake, blobs } = {}) {
   const clients = new Map();
   const codes = new Map();
   const ownerCodes = new Map();
@@ -86,6 +86,23 @@ function createHub({ trustProxyLoopback = false, duplicateProbeMs = 4_000, sendW
     }
   }
 
+  // 接入码试错：按来源地址记，10 分钟一个窗口。
+  const blobCodeFailures = new Map();
+  const BLOB_CODE_WINDOW_MS = 10 * 60_000, BLOB_CODE_MAX_FAILURES = 10;
+  function blobCodeLocked(address) {
+    const entry = blobCodeFailures.get(address);
+    if (!entry) return false;
+    if (entry.until <= Date.now()) { blobCodeFailures.delete(address); return false; }
+    return entry.count >= BLOB_CODE_MAX_FAILURES;
+  }
+  function blobCodeFailed(address) {
+    const now = Date.now();
+    if (blobCodeFailures.size > 10_000) for (const [key, value] of blobCodeFailures) if (value.until <= now) blobCodeFailures.delete(key);
+    let entry = blobCodeFailures.get(address);
+    if (!entry || entry.until <= now) { entry = { count: 0, until: now + BLOB_CODE_WINDOW_MS }; blobCodeFailures.set(address, entry); }
+    entry.count++;
+  }
+
   function limited(deviceId, operation, maximum) {
     const key = `${deviceId}:${operation}`;
     const now = Date.now();
@@ -130,14 +147,24 @@ function createHub({ trustProxyLoopback = false, duplicateProbeMs = 4_000, sendW
     }
   }
 
+  // 本机反向代理传入的 X-Real-IP 才可信（见 README），用于限流。
+  function sourceAddress(req) {
+    const socketAddress = req.socket.remoteAddress;
+    const realIP = req.headers['x-real-ip'];
+    const trustedProxy = trustProxyLoopback === true && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(socketAddress);
+    return trustedProxy && typeof realIP === 'string' && isIP(realIP) ? realIP : socketAddress;
+  }
+
   const server = http.createServer((req, res) => {
+    // 中继暂存（开启时）：/v2/blobs 下的上传、提交、下载与删除，见 blobs.js。
+    if (blobs && blobs.handle(req, res, sourceAddress(req))) return;
     if (req.url !== '/health' && req.url !== '/') {
       res.writeHead(404);
       res.end('Not Found');
       return;
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', service: 'openbullet-hub', protocol: 2, features: ['stateless'] }));
+    res.end(JSON.stringify({ status: 'ok', service: 'openbullet-hub', protocol: 2, features: blobs ? ['stateless', 'blobs'] : ['stateless'] }));
   });
   const wss = new WebSocketServer({ noServer: true, maxPayload: 512 * 1024, perMessageDeflate: false });
   server.on('upgrade', (req, socket, head) => {
@@ -149,10 +176,7 @@ function createHub({ trustProxyLoopback = false, duplicateProbeMs = 4_000, sendW
   });
 
   wss.on('connection', (ws, req) => {
-    const socketAddress = req.socket.remoteAddress;
-    const realIP = req.headers['x-real-ip'];
-    const trustedProxy = trustProxyLoopback === true && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(socketAddress);
-    const address = trustedProxy && typeof realIP === 'string' && isIP(realIP) ? realIP : socketAddress;
+    const address = sourceAddress(req);
     const client = { ws, address, deviceId: null, profile: null, streams: new Set(), alive: true };
     let nonce = crypto.randomBytes(32).toString('base64url');
     const timeout = setTimeout(() => ws.close(1008, 'REGISTRATION_TIMEOUT'), 10_000);
@@ -221,11 +245,25 @@ function createHub({ trustProxyLoopback = false, duplicateProbeMs = 4_000, sendW
         client.platform = typeof message.platform === 'string' ? message.platform : 'unknown';
         clients.set(client.deviceId, client);
         clearTimeout(timeout);
-        send(client, { type: 'hub.registered', deviceId: client.deviceId, status: 'ok' });
+        send(client, { type: 'hub.registered', deviceId: client.deviceId, status: 'ok', ...(blobs ? { blobs: blobs.capabilities() } : {}) });
         return;
       }
       if (!client.deviceId) return error(client, 'UNAUTHENTICATED', message);
       if (message.type === 'hub.ping') return send(client, { type: 'hub.pong' });
+      if (message.type === 'blob.token') {
+        if (!blobs) return error(client, 'BLOB_DISABLED', message);
+        if (limited(client.deviceId, 'blob-token', 120)) return error(client, 'RATE_LIMITED', message);
+        // 试接入码按来源地址计数（2026-11-28 审查：原来按连接和设备身份计，重连或换一个自生成的身份就清零）：
+        // 同一地址 10 分钟内错 10 次，之后这 10 分钟里一律拒绝，不再比对接入码。
+        if (blobCodeLocked(client.address)) return error(client, 'BLOB_ACCESS_DENIED', message);
+        try {
+          const { token, expiresAt } = blobs.issueToken(client.deviceId, message.accessCode);
+          return send(client, { type: 'blob.token.ok', token, expiresAt, requestId: typeof message.requestId === 'string' ? message.requestId : undefined });
+        } catch (_) {
+          blobCodeFailed(client.address);
+          return error(client, 'BLOB_ACCESS_DENIED', message);
+        }
+      }
       if (message.type === 'push.register') {
         const token = message.token;
         if (token !== null && !validPushToken(token)) { return error(client, 'INVALID_PUSH_TOKEN', message); }
@@ -350,6 +388,7 @@ function createHub({ trustProxyLoopback = false, duplicateProbeMs = 4_000, sendW
   const close = server.close.bind(server);
   server.close = (callback) => {
     clearInterval(heartbeat);
+    blobs?.close();
     for (const ws of wss.clients) ws.terminate();
     wss.close();
     return close(callback);
@@ -365,5 +404,7 @@ if (require.main === module) {
   const trustProxyLoopback = process.env.HUB_TRUST_PROXY_LOOPBACK === '1';
   const projectId = process.env.OPENBULLET_FCM_PROJECT_ID, credentialFile = process.env.OPENBULLET_FCM_CREDENTIALS;
   const sendWake = projectId && credentialFile ? require('./fcm').createFcmSender({ projectId, credentialFile }) : undefined;
-  createHub({ trustProxyLoopback, sendWake }).listen(port, host, () => console.log(`openBullet Hub protocol 2 listening on ${host}:${port}`));
+  const blobs = require('./blobs').blobStoreFromEnv();
+  createHub({ trustProxyLoopback, sendWake, blobs }).listen(port, host, () =>
+    console.log(`Pullet Hub protocol 2 listening on ${host}:${port}${blobs ? ' (blob storage on)' : ''}`));
 }

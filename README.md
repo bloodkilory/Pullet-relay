@@ -1,13 +1,14 @@
-# openBullet relay
+# Pullet relay
 
 English · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md)
 
-openBullet connects your devices directly when they are on the same network. To reach a device across the internet, both
-devices connect to a relay. openBullet doesn't run one for you: this repository is the relay, a small Node.js server you
+Pullet connects your devices directly when they are on the same network. To reach a device across the internet, both
+devices connect to a relay. Pullet doesn't run one for you: this repository is the relay, a small Node.js server you
 run yourself. It forwards encrypted bytes between devices and cannot read them.
 
-- **Stateless.** Nothing is written to disk, and a restart clears everything it held in memory.
-- **Small.** One file of server code, one dependency (`ws`).
+- **Stateless by default.** Nothing is written to disk, and a restart clears everything it held in memory. The one
+  exception is optional file storage for group files, which you turn on yourself (section 7).
+- **Small.** Two files of server code (`blobs.js` is the optional file storage), one dependency (`ws`).
 - **MIT licensed.** Run it, change it, share it.
 
 ## Contents
@@ -42,7 +43,8 @@ keys to read them.
 It writes nothing to disk and logs a single line when it starts. While it runs, memory holds only what it needs to
 connect devices: the connected devices, pairing codes (gone after 10 minutes), rate-limit counters, and push tokens and
 block lists if push wake-up is in use. You are the operator, so the metadata on the right passes through a server you
-control.
+control. If you turn on file storage (section 7), it also keeps group files that were encrypted on the sending device,
+until they expire; it can't read them.
 
 ## 2. Requirements
 
@@ -57,14 +59,14 @@ control.
 ## 3. Try it on your computer
 
 ```bash
-git clone https://github.com/bloodkilory/openBullet-relay.git
-cd openBullet-relay
+git clone https://github.com/bloodkilory/Pullet-relay.git
+cd Pullet-relay
 npm ci --omit=dev --ignore-scripts
 npm test
 npm start
 ```
 
-`npm start` prints `openBullet Hub protocol 2 listening on 127.0.0.1:9000`. In a second terminal:
+`npm start` prints `Pullet Hub protocol 2 listening on 127.0.0.1:9000`. In a second terminal:
 
 ```bash
 curl http://127.0.0.1:9000/health
@@ -90,7 +92,7 @@ command -v node  # the path the service file uses, normally /usr/bin/node
 **4.2 The code.**
 
 ```bash
-sudo git clone https://github.com/bloodkilory/openBullet-relay.git /opt/openbullet-relay
+sudo git clone https://github.com/bloodkilory/Pullet-relay.git /opt/openbullet-relay
 cd /opt/openbullet-relay
 sudo npm ci --omit=dev --ignore-scripts
 ```
@@ -132,7 +134,9 @@ replacing it.
 - pass WebSocket upgrades on `/v2/hub` to `127.0.0.1:9000` over HTTP/1.1;
 - set `X-Real-IP` to the client's address, overwriting any value the client sent;
 - keep idle connections open for at least a minute (the relay pings every 30 seconds) and not buffer the stream;
-- present a certificate the devices trust.
+- present a certificate the devices trust;
+- only if you turn on file storage: pass plain HTTP requests on `/v2/blobs` to `127.0.0.1:9000`, with request bodies
+  up to 2 MB and read/write timeouts of at least two minutes.
 
 `X-Real-IP` matters because pairing is rate-limited per address. Without it every user appears as `127.0.0.1` and shares
 one allowance, for example 20 new pairing codes per minute for everyone. The relay only reads the header from
@@ -164,9 +168,66 @@ Settings are environment variables, set as `Environment=` lines in the service f
 | `HOST` | `127.0.0.1` | Address to listen on. Keep the loopback address behind a reverse proxy. |
 | `PORT` | `9000` | Port to listen on. |
 | `HUB_TRUST_PROXY_LOOPBACK` | off | `1` takes the client address from `X-Real-IP` on connections from `127.0.0.1` or `::1`. Needed behind a proxy on the same machine. |
-| `OPENBULLET_FCM_PROJECT_ID`, `OPENBULLET_FCM_CREDENTIALS` | unset | Wake Android devices through Firebase Cloud Messaging. This only works for app builds made with the same Firebase project; the official openBullet apps can't be woken by a self-hosted relay. Leave both unset. |
+| `OPENBULLET_FCM_PROJECT_ID`, `OPENBULLET_FCM_CREDENTIALS` | unset | Wake Android devices through Firebase Cloud Messaging. This only works for app builds made with the same Firebase project; the official Pullet apps can't be woken by a self-hosted relay. Leave both unset. |
 
 The memory limits are in the service file: `--max-old-space-size` (JavaScript heap, MB) in `ExecStart`, and `MemoryMax`.
+
+### File storage (optional)
+
+Off unless you set `HUB_BLOB_DIR`. With it on, someone who sends a file to a group uploads it **once, encrypted**, and
+every member's devices download it when they can; the sender can go offline as soon as the upload finishes. Without it,
+group files go straight from device to device as before.
+
+- Each file gets its own random key and is encrypted on the sending device with AES-256-GCM in 1 MiB chunks before it is
+  uploaded. The key and the download token travel only inside the group message the sender signs, over the encrypted
+  sessions between devices. **The relay never gets the key and cannot read the file.**
+- A changed, missing, reordered or truncated chunk fails decryption on the receiving device, which then also checks the
+  SHA-256 from the signed message. The relay stores only the SHA-256 of each download token.
+- The relay sees which device uploaded, the encrypted size, upload and expiry times, how often a file was downloaded and
+  the downloaders' IP addresses. It does not see file names, contents, types or who is in the group. As operator you can
+  delete a file or refuse to serve it, which stops downloads but cannot break secrecy or integrity.
+
+To turn it on, give the service a private directory it may write to and set the variables:
+
+```bash
+sudo systemctl edit openbullet-relay
+```
+
+```ini
+[Service]
+StateDirectory=openbullet-relay
+StateDirectoryMode=0700
+Environment=HUB_BLOB_DIR=/var/lib/openbullet-relay/blobs
+Environment=HUB_BLOB_ACCESS_CODE=<a code you give only to your own people>
+```
+
+Then add the `/v2/blobs` block to the reverse proxy (it is in `deploy/Caddyfile.example`, commented out), reload the
+proxy and restart the relay. `/health` now lists `"blobs"` in `features`. Without the proxy route, uploads fail and the
+apps fall back to sending directly.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `HUB_BLOB_DIR` | unset | Storage directory. Unset means storage is off. |
+| `HUB_BLOB_RETENTION_HOURS` | `72` | How long a committed file is kept, 1–168. |
+| `HUB_BLOB_MAX_BYTES` | `2147483648` | Largest single file (2 GB). |
+| `HUB_BLOB_DEVICE_QUOTA_BYTES` | `5368709120` | Unexpired files per device in total (5 GB). |
+| `HUB_BLOB_TOTAL_BYTES` | `42949672960` | All files in total (40 GB). |
+| `HUB_BLOB_DISK_WATERMARK` | `0.85` | Refuse new files once the disk holding the directory is this full. |
+| `HUB_BLOB_ACCESS_CODE` | unset | Optional access code. When set, the app must have the same code in its Internet settings to upload; downloads don't need it. |
+
+Any device that can reach the relay can register, and device identities cost nothing to make. **Without an access code,
+anyone can store encrypted files on your relay**, limited only by the total size and the disk watermark (the per-device
+quota doesn't stop someone who keeps making new identities). On a public server, set `HUB_BLOB_ACCESS_CODE` and share it
+only with your people: send them the address as `wss://relay.example.com/v2/hub#code=<code>` and they paste it into the
+app's relay address box (the app can also copy the address with the code); their other devices pick it up automatically.
+When a file is over a limit, the disk is full or the code is wrong, the relay refuses it and the app sends directly
+instead. Expired files, and uploads not committed within 6 hours, are removed every 10 minutes; after a restart the
+relay rebuilds its index from the directory.
+
+- Plan disk space as total limit ÷ watermark: the default 40 GB limit needs at least 50 GB free.
+- **Don't back up the storage directory.** It holds only ciphertext, and a backup only keeps expired files around longer.
+- Disk use and compliance are your responsibility as operator. The files are end-to-end encrypted; you can't and don't
+  need to look inside.
 
 ## 8. Day-to-day operation
 
@@ -259,17 +320,21 @@ service file.
 
 ## 11. How it works
 
-- `GET /health` returns `{"status":"ok","service":"openbullet-hub","protocol":2,"features":["stateless"]}`.
+- `GET /health` returns `{"status":"ok","service":"openbullet-hub","protocol":2,"features":["stateless"]}`, with
+  `"blobs"` added to `features` while file storage is on.
 - `/v2/hub` is a WebSocket. A device answers the relay's challenge by signing it with its Ed25519 key; its device ID is
   the SHA-256 of that public key. After that the relay hands out and redeems pairing codes, reports which devices are
   online, and forwards stream bytes with credit-based flow control.
 - Inside each stream the two devices run TLS 1.3 with pinned self-signed certificates and check each other's device
   signatures. The relay never holds those keys.
 
-`index.js` and the tests in `test/` are the reference for the protocol.
+- With file storage on, `/v2/blobs` takes encrypted uploads in chunks from registered devices, commits them, serves
+  them to holders of a download token and deletes them when they expire (`blobs.js`).
+
+`index.js`, `blobs.js` and the tests in `test/` are the reference for the protocol.
 
 ## 12. Security and license
 
 Please report security problems privately to openbullet.official@gmail.com instead of opening a public issue.
 
-The relay is released under the [MIT License](LICENSE). The openBullet apps are separate and not covered by it.
+The relay is released under the [MIT License](LICENSE). The Pullet apps are separate and not covered by it.

@@ -1,12 +1,12 @@
 {
   "name": "openbullet-relay",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
-  "description": "The openBullet relay: connects openBullet devices across the internet without being able to read what they send.",
+  "description": "The Pullet relay: connects Pullet devices across the internet without being able to read what they send, with optional encrypted file storage for groups.",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/bloodkilory/openBullet-relay.git"
+    "url": "https://github.com/bloodkilory/Pullet-relay.git"
   },
   "engines": {
     "node": ">=20"

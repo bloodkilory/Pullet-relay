@@ -1,8 +1,8 @@
-# systemd service for the openBullet relay. Install: see README, section 3.
+# systemd service for the Pullet relay. Install: see README, section 3.
 # If `command -v node` is not /usr/bin/node, change ExecStart to that path.
 [Unit]
-Description=openBullet relay
-Documentation=https://github.com/bloodkilory/openBullet-relay
+Description=Pullet relay
+Documentation=https://github.com/bloodkilory/Pullet-relay
 After=network-online.target
 Wants=network-online.target
 
@@ -15,6 +15,11 @@ Environment=HOST=127.0.0.1
 Environment=PORT=9000
 # The reverse proxy on this machine sets X-Real-IP; rate limits then count each real client address.
 Environment=HUB_TRUST_PROXY_LOOPBACK=1
+
+# Optional file storage (README, section 7) needs a writable directory; add with `systemctl edit`:
+#   StateDirectory=openbullet-relay
+#   StateDirectoryMode=0700
+#   Environment=HUB_BLOB_DIR=/var/lib/openbullet-relay/blobs
 
 # A throwaway system user that can read the code and write nothing.
 DynamicUser=yes

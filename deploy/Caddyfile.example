@@ -1,4 +1,4 @@
-# Caddy site for the openBullet relay. Replace relay.example.com with your domain.
+# Caddy site for the Pullet relay. Replace relay.example.com with your domain.
 # Caddy obtains and renews the certificate itself; ports 80 and 443 must reach this machine.
 relay.example.com {
 	handle /v2/hub {
@@ -9,6 +9,19 @@ relay.example.com {
 			stream_close_delay 24h
 		}
 	}
+	# Only for file storage (HUB_BLOB_DIR set; README, section 7): uncomment these lines.
+	# handle /v2/blobs* {
+	# 	request_body {
+	# 		max_size 2MB
+	# 	}
+	# 	reverse_proxy 127.0.0.1:9000 {
+	# 		header_up X-Real-IP {remote_host}
+	# 		transport http {
+	# 			read_timeout 120s
+	# 			write_timeout 120s
+	# 		}
+	# 	}
+	# }
 	handle /health {
 		reverse_proxy 127.0.0.1:9000
 	}
