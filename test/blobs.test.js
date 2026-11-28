@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { WebSocket } = require('ws');
 const { createHub } = require('../index');
-const { createBlobStore, CIPHER_CHUNK } = require('../blobs');
+const { createBlobStore, blobStoreFromEnv, CIPHER_CHUNK } = require('../blobs');
 
 function identity(name = 'Blob device') {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
@@ -195,4 +195,21 @@ test('expired and unfinished uploads are swept, and a restarted relay rebuilds i
   hub.advance(5 * 3600_000);
   hub.store.sweep();
   assert.equal(fs.existsSync(path.join(hub.dir, unfinished.body.blobId)), false);
+});
+
+// 2026-11-29（项目审查待确认事项 R3）：开暂存必须设接入码，否则中继不开暂存并说明原因。
+test('file storage only turns on from the environment when an access code is set', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openbullet-blob-env-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const logged = [];
+  assert.equal(blobStoreFromEnv({}, logged.push.bind(logged)), undefined);
+  assert.deepEqual(logged, [], 'no storage asked for, nothing to say');
+  assert.equal(blobStoreFromEnv({ HUB_BLOB_DIR: dir }, logged.push.bind(logged)), undefined);
+  assert.equal(blobStoreFromEnv({ HUB_BLOB_DIR: dir, HUB_BLOB_ACCESS_CODE: '' }, logged.push.bind(logged)), undefined);
+  assert.equal(logged.length, 2);
+  assert.match(logged[0], /HUB_BLOB_ACCESS_CODE/);
+  const store = blobStoreFromEnv({ HUB_BLOB_DIR: dir, HUB_BLOB_ACCESS_CODE: 'our-team-code' }, logged.push.bind(logged));
+  t.after(() => store.close());
+  assert.equal(store.capabilities().accessCode, true);
+  assert.equal(logged.length, 2);
 });

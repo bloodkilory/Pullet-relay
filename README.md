@@ -42,7 +42,8 @@ keys to read them.
 
 It writes nothing to disk and logs a single line when it starts. While it runs, memory holds only what it needs to
 connect devices: the connected devices, pairing codes (gone after 10 minutes), rate-limit counters, and push tokens and
-block lists if push wake-up is in use. You are the operator, so the metadata on the right passes through a server you
+block lists if push wake-up is in use (kept while a device is offline so it can be woken, and dropped after 30 days
+offline). You are the operator, so the metadata on the right passes through a server you
 control. If you turn on file storage (section 7), it also keeps group files that were encrypted on the sending device,
 until they expire; it can't read them.
 
@@ -168,13 +169,14 @@ Settings are environment variables, set as `Environment=` lines in the service f
 | `HOST` | `127.0.0.1` | Address to listen on. Keep the loopback address behind a reverse proxy. |
 | `PORT` | `9000` | Port to listen on. |
 | `HUB_TRUST_PROXY_LOOPBACK` | off | `1` takes the client address from `X-Real-IP` on connections from `127.0.0.1` or `::1`. Needed behind a proxy on the same machine. |
+| `HUB_MAX_CONNECTIONS_PER_ADDRESS` | `64` | Connections allowed at once from one client address. A computer uses one for the app and one for each AI assistant, and many phones can share one address behind a mobile carrier's NAT, so don't set it low. |
 | `OPENBULLET_FCM_PROJECT_ID`, `OPENBULLET_FCM_CREDENTIALS` | unset | Wake Android devices through Firebase Cloud Messaging. This only works for app builds made with the same Firebase project; the official Pullet apps can't be woken by a self-hosted relay. Leave both unset. |
 
 The memory limits are in the service file: `--max-old-space-size` (JavaScript heap, MB) in `ExecStart`, and `MemoryMax`.
 
 ### File storage (optional)
 
-Off unless you set `HUB_BLOB_DIR`. With it on, someone who sends a file to a group uploads it **once, encrypted**, and
+Off unless you set both `HUB_BLOB_DIR` and `HUB_BLOB_ACCESS_CODE`. With it on, someone who sends a file to a group uploads it **once, encrypted**, and
 every member's devices download it when they can; the sender can go offline as soon as the upload finishes. Without it,
 group files go straight from device to device as before.
 
@@ -213,12 +215,11 @@ apps fall back to sending directly.
 | `HUB_BLOB_DEVICE_QUOTA_BYTES` | `5368709120` | Unexpired files per device in total (5 GB). |
 | `HUB_BLOB_TOTAL_BYTES` | `42949672960` | All files in total (40 GB). |
 | `HUB_BLOB_DISK_WATERMARK` | `0.85` | Refuse new files once the disk holding the directory is this full. |
-| `HUB_BLOB_ACCESS_CODE` | unset | Optional access code. When set, the app must have the same code in its Internet settings to upload; downloads don't need it. |
+| `HUB_BLOB_ACCESS_CODE` | unset | Access code, **required for storage**. With `HUB_BLOB_DIR` set but no code, storage stays off and the relay says why in its log. The app must have the same code in its Internet settings to upload; downloads don't need it. |
 
-Any device that can reach the relay can register, and device identities cost nothing to make. **Without an access code,
-anyone can store encrypted files on your relay**, limited only by the total size and the disk watermark (the per-device
-quota doesn't stop someone who keeps making new identities). On a public server, set `HUB_BLOB_ACCESS_CODE` and share it
-only with your people: send them the address as `wss://relay.example.com/v2/hub#code=<code>` and they paste it into the
+Any device that can reach the relay can register, and device identities cost nothing to make, so the per-device quota
+doesn't stop someone who keeps making new identities. That is why storage needs an access code: without one, anyone who
+found your relay could fill its disk. Share the code only with your people: send them the address as `wss://relay.example.com/v2/hub#code=<code>` and they paste it into the
 app's relay address box (the app can also copy the address with the code); their other devices pick it up automatically.
 When a file is over a limit, the disk is full or the code is wrong, the relay refuses it and the app sends directly
 instead. Expired files, and uploads not committed within 6 hours, are removed every 10 minutes; after a restart the
@@ -251,6 +252,9 @@ curl http://127.0.0.1:9000/health
 A restart closes every connection. The apps reconnect by themselves; pairing codes that were waiting are lost and have to
 be generated again.
 
+Updating from 0.3 or earlier: file storage now needs `HUB_BLOB_ACCESS_CODE`. A relay that had storage on without a code
+starts with storage off (the log says so) and the apps send group files directly until you set one.
+
 **Roll back** to the version you wrote down:
 
 ```bash
@@ -279,14 +283,24 @@ These are fixed in `index.js`.
 | --- | --- |
 | Pairing codes | 6 digits, single use, valid for 10 minutes |
 | Creating codes | 20 per minute per address, 5 per minute per device |
-| Trying codes | 30 per minute per address, 10 per minute per device |
-| Streams | 16 open per device, 1024 on the relay, 600 new per minute per device |
+| Trying codes | 30 per minute per address, 10 per minute per device; 5 wrong codes from one address lock that address out for 10 minutes; 300 wrong codes across the relay within 10 minutes pause code entry for everyone until the 10 minutes are up |
+| Streams | counted by who opened them: 32 opened by one device, 8 from one device to another, 64 into one device (16 of them from any one address), 2048 on the relay, 600 new per minute per device |
+| Idle streams | closed after 60 seconds with no data, credit or finish in either direction (the apps send a heartbeat every 10 seconds) |
+| Connections | 64 at once per client address (`HUB_MAX_CONNECTIONS_PER_ADDRESS`); more get HTTP 429 |
+| Presence and pings | `peer.query` 120 per minute per device; `hub.ping` 120 per minute per device, and a device that sends more is disconnected |
 | Flow control | 8 MiB window per stream and direction, 64 KiB per data frame, 64 MiB buffered for a slow receiver |
 | Control messages | 512 KiB per WebSocket message |
 | Registration | must finish within 10 seconds of connecting |
 | Heartbeat | ping every 30 seconds; a device that registers again replaces its old connection if the old one doesn't answer within 4 seconds |
 | Profiles | name up to 20 characters, avatar up to 256 KiB |
-| Push wake-up | 60 per minute per device, one per target every 10 seconds |
+| Push wake-up | 60 per minute per device, one per target every 10 seconds; registering a token 30 times per minute per device; tokens of devices offline for 30 days are dropped, and at most 20,000 devices are kept (the one offline longest goes first) |
+
+Streams are counted by who opened them so that strangers can only use up a device's incoming share: even then, the device
+can still reach its contacts by connecting out. A pair of devices normally needs at most one stream for the session and
+four for uploads, plus a short overlap while reconnecting, hence 8 in each direction. A wrong pairing code can't be tied
+to any one code, so guesses are counted per address and across the relay. Ten minutes is how long a code lives, so each
+code can be guessed about 300 times at most (about a 0.03% chance), and a match still has to be accepted on both devices.
+The trade-off: someone guessing from many addresses can pause pairing on your relay until the window ends.
 
 ## 10. Troubleshooting
 
@@ -306,8 +320,11 @@ These are fixed in `index.js`.
 **The proxy returns 502.** The relay isn't running: see `systemctl status openbullet-relay` and
 `journalctl -u openbullet-relay`.
 
-**Everyone gets "too many attempts" when pairing.** The relay sees every user as the same address: the proxy doesn't set
-`X-Real-IP`, or `HUB_TRUST_PROXY_LOOPBACK` isn't `1`.
+**Everyone gets "too many attempts" when pairing, or connections are refused with 429.** The relay sees every user as the
+same address: the proxy doesn't set `X-Real-IP`, or `HUB_TRUST_PROXY_LOOPBACK` isn't `1`.
+
+**File storage doesn't turn on.** The log says `File storage stays off`: set `HUB_BLOB_ACCESS_CODE` next to
+`HUB_BLOB_DIR` and restart.
 
 **A pairing code is rejected.** Codes expire after 10 minutes and work once, and both devices must use the same relay
 address.

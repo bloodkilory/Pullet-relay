@@ -64,7 +64,11 @@ function createBlobStore({ dir, retentionHours = 72, maxBytes = 2 * 1024 ** 3, d
 
   function sweep() {
     const t = now();
-    for (const [id, meta] of blobs) if (meta.expiresAt <= t) remove(id);
+    // 一个目录删不掉（还有上传在写、权限问题）不能让定时器抛出未捕获异常、带走整个中继进程；下次清理再试（2026-11-29 审查）。
+    for (const [id, meta] of blobs) {
+      if (meta.expiresAt > t) continue;
+      try { remove(id); } catch (error) { console.error(`blob sweep: could not remove ${id}: ${error.code || error.message}`); }
+    }
     for (const [token, info] of uploadTokens) if (info.expiresAt <= t) uploadTokens.delete(token);
     for (const [ip, rate] of downloadRates) if (rate.until <= t) downloadRates.delete(ip);
   }
@@ -161,7 +165,13 @@ function createBlobStore({ dir, retentionHours = 72, maxBytes = 2 * 1024 ** 3, d
         size += part.length;
         if (size > expected) throw new BlobError(400, 'INVALID_ARGUMENT');
         if (failed) throw failed;
-        if (!out.write(part)) await new Promise((resolve) => { out.once('drain', resolve); out.once('error', resolve); });
+        // 等写盘时挂的两个监听用完就摘掉：原来每次背压都多留一个 error 监听，一个分块就能攒出十几个（Node 报 MaxListeners）。
+        if (!out.write(part)) {
+          await new Promise((resolve) => {
+            const done = () => { out.off('drain', done); out.off('error', done); resolve(); };
+            out.once('drain', done); out.once('error', done);
+          });
+        }
       }
       if (failed) throw failed;
       await new Promise((resolve, reject) => { out.once('error', reject); out.end(() => failed ? reject(failed) : resolve()); });
@@ -255,8 +265,14 @@ function createBlobStore({ dir, retentionHours = 72, maxBytes = 2 * 1024 ** 3, d
 }
 
 /** 从环境变量创建；没设 `HUB_BLOB_DIR` 返回 undefined（不开启暂存）。 */
-function blobStoreFromEnv(env = process.env) {
+function blobStoreFromEnv(env = process.env, log = console.error) {
   if (!env.HUB_BLOB_DIR) return undefined;
+  // 2026-11-29（项目审查待确认事项 R3）：不设接入码就不开暂存。设备身份可以随手生成，没有接入码时
+  // 任何知道中继地址的人都能往上存文件，直到占满总量上限。
+  if (!env.HUB_BLOB_ACCESS_CODE) {
+    log('File storage stays off: HUB_BLOB_DIR is set but HUB_BLOB_ACCESS_CODE is not. Set an access code to turn storage on.');
+    return undefined;
+  }
   const number = (name, fallback) => env[name] === undefined || env[name] === '' ? fallback : Number(env[name]);
   return createBlobStore({
     dir: env.HUB_BLOB_DIR,
@@ -265,7 +281,7 @@ function blobStoreFromEnv(env = process.env) {
     deviceQuota: number('HUB_BLOB_DEVICE_QUOTA_BYTES', 5 * 1024 ** 3),
     totalBytes: number('HUB_BLOB_TOTAL_BYTES', 40 * 1024 ** 3),
     watermark: number('HUB_BLOB_DISK_WATERMARK', 0.85),
-    accessCode: env.HUB_BLOB_ACCESS_CODE || '',
+    accessCode: env.HUB_BLOB_ACCESS_CODE,
   });
 }
 

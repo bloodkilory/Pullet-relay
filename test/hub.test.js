@@ -312,14 +312,61 @@ test('sender exceeding the eight MiB window closes its stream', async (t) => {
   assert.equal((await b.next()).type, 'stream.closed');
 });
 
-test('stream limits count streams opened by either participant', async (t) => {
+// 2026-11-29（R3）：流按发起方分开计。同一方向最多 8 条，反方向和这台设备自己发起的不受影响。
+test('stream limits count each direction separately, so a full inbound side never blocks dialling out', async (t) => {
   const hub = await start(t);
   const a = await connect(hub, identity());
   const b = await connect(hub, identity());
-  await pair(a, b);
-  for (let index = 0; index < 16; index++) await stream(a, b);
-  b.send({ type: 'stream.open', streamId: crypto.randomBytes(16).toString('hex'), targetId: a.person.id });
-  assert.equal((await b.next()).error, 'STREAM_LIMIT');
+  for (let index = 0; index < 8; index++) await stream(a, b);
+  a.send({ type: 'stream.open', streamId: crypto.randomBytes(16).toString('hex'), targetId: b.person.id });
+  assert.equal((await a.next()).error, 'STREAM_LIMIT');
+  await stream(b, a);
+  const c = await connect(hub, identity());
+  await stream(b, c);
+});
+
+test('one address cannot fill a device with streams by rotating identities', async (t) => {
+  const hub = await start(t, { trustProxyLoopback: true });
+  const victim = await connect(hub, identity(), true, { 'X-Real-IP': '198.51.100.9' });
+  const friend = await connect(hub, identity(), true, { 'X-Real-IP': '203.0.113.7' });
+  const strangers = [];
+  for (let index = 0; index < 3; index++) strangers.push(await connect(hub, identity(), true, { 'X-Real-IP': '192.0.2.66' }));
+  for (const stranger of strangers.slice(0, 2)) for (let index = 0; index < 8; index++) await stream(stranger, victim);
+  strangers[2].send({ type: 'stream.open', streamId: crypto.randomBytes(16).toString('hex'), targetId: victim.person.id });
+  assert.equal((await strangers[2].next()).error, 'STREAM_LIMIT', 'sixteen streams from one address is the most it gets');
+  await stream(friend, victim);
+  await stream(victim, friend);
+});
+
+test('a device takes at most 64 inbound streams in all', async (t) => {
+  const hub = await start(t, { trustProxyLoopback: true });
+  const victim = await connect(hub, identity(), true, { 'X-Real-IP': '198.51.100.9' });
+  for (let address = 1; address <= 4; address++) {
+    for (let person = 0; person < 2; person++) {
+      const sender = await connect(hub, identity(), true, { 'X-Real-IP': `192.0.2.${address}` });
+      for (let index = 0; index < 8; index++) await stream(sender, victim);
+    }
+  }
+  const late = await connect(hub, identity(), true, { 'X-Real-IP': '192.0.2.99' });
+  late.send({ type: 'stream.open', streamId: crypto.randomBytes(16).toString('hex'), targetId: victim.person.id });
+  assert.equal((await late.next()).error, 'STREAM_LIMIT');
+  await stream(victim, late);
+});
+
+test('a stream with no traffic either way is closed after the idle limit, a busy one stays', async (t) => {
+  const hub = await start(t, { streamIdleMs: 300 });
+  const a = await connect(hub, identity());
+  const b = await connect(hub, identity());
+  const busy = await stream(a, b), idle = await stream(a, b);
+  for (let tick = 0; tick < 8; tick++) {
+    a.ws.send(binary(busy));
+    assert.equal((await b.next((message) => Buffer.isBuffer(message))).subarray(16).toString(), 'opaque TLS');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.equal((await a.next((message) => message.type === 'stream.closed')).streamId, idle);
+  assert.equal((await b.next((message) => message.type === 'stream.closed')).streamId, idle);
+  a.ws.send(binary(busy));
+  assert.equal((await b.next((message) => Buffer.isBuffer(message))).subarray(16).toString(), 'opaque TLS', 'the busy stream is still open');
 });
 
 test('the relay keeps no state: a restart forgets nothing it needs and writes no file', async (t) => {
@@ -391,7 +438,7 @@ test('pairing guesses remain rate limited after reconnecting the same identity',
   const hub = await start(t);
   const person = identity();
   const a = await connect(hub, person);
-  for (let index = 0; index < 10; index++) {
+  for (let index = 0; index < 5; index++) {
     a.send({ type: 'pairing.useCode', code: '000000', requestId: String(index) });
     assert.equal((await a.next()).error, 'INVALID_OR_EXPIRED_CODE');
   }
@@ -433,17 +480,30 @@ test('health reports protocol 2 without identity or profile information', async 
   assert.equal(JSON.stringify(result).includes('Private name'), false);
 });
 
+// 2026-11-29（R3）：同一地址 10 分钟里猜错 5 次就停 10 分钟，换身份也一样。
 test('pairing code guesses are rate limited across rotating identities at one address', async (t) => {
   const hub = await start(t);
-  for (let index = 0; index < 4; index++) {
+  for (let index = 0; index < 6; index++) {
     const client = await connect(hub, identity());
-    for (let guess = 0; guess < 10; guess++) {
-      client.send({ type: 'pairing.useCode', code: '000000', requestId: 'guess' });
-      const response = await client.next();
-      assert.equal(response.error, index === 3 ? 'RATE_LIMITED' : 'INVALID_OR_EXPIRED_CODE');
-    }
+    client.send({ type: 'pairing.useCode', code: '000000', requestId: 'guess' });
+    assert.equal((await client.next()).error, index === 5 ? 'RATE_LIMITED' : 'INVALID_OR_EXPIRED_CODE');
     client.ws.close();
   }
+});
+
+test('the whole relay stops taking guesses once the shared budget for the window is used up', async (t) => {
+  let now = 1700000000000;
+  t.mock.method(Date, 'now', () => now);
+  const hub = await start(t, { trustProxyLoopback: true, pairingGuessBudget: 3 });
+  for (let index = 0; index < 4; index++) {
+    const client = await connect(hub, identity(), true, { 'X-Real-IP': `192.0.2.${index + 1}` });
+    client.send({ type: 'pairing.useCode', code: '000000' });
+    assert.equal((await client.next()).error, index === 3 ? 'RATE_LIMITED' : 'INVALID_OR_EXPIRED_CODE');
+  }
+  now += 10 * 60_000;
+  const later = await connect(hub, identity(), true, { 'X-Real-IP': '192.0.2.50' });
+  later.send({ type: 'pairing.useCode', code: '000000' });
+  assert.equal((await later.next()).error, 'INVALID_OR_EXPIRED_CODE', 'a new window starts again');
 });
 
 test('query without peer IDs returns nothing because the relay keeps no pairs', async (t) => {
@@ -514,12 +574,10 @@ test('registration rejects profiles whose color would fail the peer application 
 
 test('proxy headers are ignored by default when enforcing address guess limits', async (t) => {
   const hub = await start(t);
-  for (let index = 0; index < 4; index++) {
+  for (let index = 0; index < 6; index++) {
     const client = await connect(hub, identity(), true, { 'X-Real-IP': `192.0.2.${index + 1}` });
-    for (let guess = 0; guess < 10; guess++) {
-      client.send({ type: 'pairing.useCode', code: '000000' });
-      assert.equal((await client.next()).error, index === 3 ? 'RATE_LIMITED' : 'INVALID_OR_EXPIRED_CODE');
-    }
+    client.send({ type: 'pairing.useCode', code: '000000' });
+    assert.equal((await client.next()).error, index === 5 ? 'RATE_LIMITED' : 'INVALID_OR_EXPIRED_CODE');
   }
 });
 
@@ -527,7 +585,7 @@ test('trusted loopback proxy keeps separate address quotas for different real cl
   const hub = await start(t, { trustProxyLoopback: true });
   for (const ip of ['192.0.2.1', '192.0.2.2', '2001:db8::1', '2001:db8::2']) {
     const client = await connect(hub, identity(), true, { 'X-Real-IP': ip });
-    for (let guess = 0; guess < 10; guess++) {
+    for (let guess = 0; guess < 5; guess++) {
       client.send({ type: 'pairing.useCode', code: '000000' });
       assert.equal((await client.next()).error, 'INVALID_OR_EXPIRED_CODE');
     }
@@ -537,29 +595,30 @@ test('trusted loopback proxy keeps separate address quotas for different real cl
 test('trusted proxy cannot bypass the device guess limit by changing the real IP', async (t) => {
   const hub = await start(t, { trustProxyLoopback: true });
   const person = identity();
-  const first = await connect(hub, person, true, { 'X-Real-IP': '192.0.2.1' });
-  for (let guess = 0; guess < 10; guess++) {
-    first.send({ type: 'pairing.useCode', code: '000000' });
-    assert.equal((await first.next()).error, 'INVALID_OR_EXPIRED_CODE');
+  for (const ip of ['192.0.2.1', '192.0.2.2']) {
+    const client = await connect(hub, person, true, { 'X-Real-IP': ip });
+    for (let guess = 0; guess < 5; guess++) {
+      client.send({ type: 'pairing.useCode', code: '000000' });
+      assert.equal((await client.next()).error, 'INVALID_OR_EXPIRED_CODE');
+    }
+    const whenClosed = closed(client.ws);
+    client.ws.close();
+    await whenClosed;
   }
-  const whenClosed = closed(first.ws);
-  first.ws.close();
-  await whenClosed;
-  const second = await connect(hub, person, true, { 'X-Real-IP': '192.0.2.2' });
-  second.send({ type: 'pairing.useCode', code: '000000', requestId: 'same-device' });
-  const reply = await second.next();
+  const third = await connect(hub, person, true, { 'X-Real-IP': '192.0.2.3' });
+  third.send({ type: 'pairing.useCode', code: '000000', requestId: 'same-device' });
+  const reply = await third.next();
   assert.equal(reply.error, 'RATE_LIMITED');
   assert.equal(reply.requestId, 'same-device');
 });
 
 test('invalid or multiple real IP values fall back to the socket address', async (t) => {
   const hub = await start(t, { trustProxyLoopback: true });
-  for (const header of ['invalid', '192.0.2.1, 192.0.2.2', '192.0.2.1:1234', '999.0.0.1']) {
+  const headers = ['invalid', '192.0.2.1, 192.0.2.2', '192.0.2.1:1234', '999.0.0.1', 'not-an-ip', 'invalid'];
+  for (const [index, header] of headers.entries()) {
     const client = await connect(hub, identity(), true, { 'X-Real-IP': header });
-    for (let guess = 0; guess < 10; guess++) {
-      client.send({ type: 'pairing.useCode', code: '000000' });
-      assert.equal((await client.next()).error, header === '999.0.0.1' ? 'RATE_LIMITED' : 'INVALID_OR_EXPIRED_CODE');
-    }
+    client.send({ type: 'pairing.useCode', code: '000000' });
+    assert.equal((await client.next()).error, index === 5 ? 'RATE_LIMITED' : 'INVALID_OR_EXPIRED_CODE', header);
   }
 });
 
@@ -738,4 +797,82 @@ setImmediate(()=>process.exit(0));`);
         { projectId: 'test-project', credentialFile: '/unused-service-account.json' });
     } else { assert.equal(fs.existsSync(capture), false); }
   }
+});
+
+// 2026-11-29（R3）：每个来源地址的连接数有上限，在升级握手时就拒绝；断开一条又能连。
+test('each source address gets a bounded number of connections', async (t) => {
+  const hub = await start(t, { maxConnectionsPerAddress: 3 });
+  const clients = [];
+  for (let index = 0; index < 3; index++) clients.push(await connect(hub, identity(), index < 2));
+  const refused = new WebSocket(hub.url);
+  refused.on('error', () => {}); // 被拒绝的握手随后会报“连接建立前已关闭”，这里不关心。
+  const status = await new Promise((resolve) => refused.on('unexpected-response', (_, response) => resolve(response.statusCode)));
+  assert.equal(status, 429);
+  const whenClosed = closed(clients[2].ws);
+  clients[2].ws.close();
+  await whenClosed;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await connect(hub, identity());
+});
+
+test('ping floods are cut off and presence and push registration are rate limited', async (t) => {
+  const hub = await start(t);
+  const a = await connect(hub, identity());
+  for (let index = 0; index < 30; index++) {
+    a.send({ type: 'push.register', token: `token-${index}` });
+    assert.equal((await a.next()).type, 'push.registered');
+  }
+  a.send({ type: 'push.register', token: 'one-too-many' });
+  assert.equal((await a.next()).error, 'RATE_LIMITED');
+  for (let index = 0; index < 120; index++) {
+    a.send({ type: 'peer.query', peerIds: [], requestId: String(index) });
+    assert.equal((await a.next()).type, 'peer.status');
+  }
+  a.send({ type: 'peer.query', peerIds: [], requestId: 'flood' });
+  assert.deepEqual(await a.next(), { type: 'hub.error', error: 'RATE_LIMITED', requestId: 'flood' });
+  const b = await connect(hub, identity());
+  const whenClosed = closed(b.ws);
+  for (let index = 0; index < 121; index++) b.send({ type: 'hub.ping' });
+  assert.equal(await whenClosed, 1008);
+});
+
+test('push tokens of devices gone for longer than the retention period no longer wake them', async (t) => {
+  let now = 1700000000000;
+  t.mock.method(Date, 'now', () => now);
+  const calls = [];
+  const day = 24 * 3600_000;
+  const hub = await start(t, { sendWake: async (token) => { calls.push(token); }, pushRetentionMs: 30 * day });
+  const a = await connect(hub, identity()), b = await connect(hub, identity());
+  await registerPush(b, 'device-b-token');
+  const disconnected = closed(b.ws); b.ws.terminate(); await disconnected;
+  a.send({ type: 'peer.query', peerIds: [b.person.id] });
+  assert.deepEqual((await a.next()).peers, { [b.person.id]: { online: false } }, 'the relay has seen it go');
+  now += 29 * day;
+  assert.deepEqual(await pushResponse(a, { type: 'push.wake', targetId: b.person.id }), { type: 'hub.pong' });
+  assert.deepEqual(calls, ['device-b-token'], 'still woken within the retention period');
+  now += 2 * day;
+  assert.deepEqual(await pushResponse(a, { type: 'push.wake', targetId: b.person.id }), { type: 'hub.pong' });
+  assert.deepEqual(calls, ['device-b-token']);
+});
+
+test('when push storage is full the device offline the longest makes room', async (t) => {
+  let now = 1700000000000;
+  t.mock.method(Date, 'now', () => now);
+  const calls = [];
+  const hub = await start(t, { sendWake: async (token) => { calls.push(token); }, maxPushDevices: 2 });
+  const waker = await connect(hub, identity());
+  const people = [identity(), identity(), identity()];
+  for (const [index, person] of people.entries()) {
+    const client = await connect(hub, person);
+    await registerPush(client, `token-${index}`);
+    const disconnected = closed(client.ws); client.ws.terminate(); await disconnected;
+    waker.send({ type: 'peer.query', peerIds: [person.id] });
+    assert.deepEqual((await waker.next()).peers, { [person.id]: { online: false } });
+    now += 1000;
+  }
+  for (const person of people) {
+    now += 20_000;
+    assert.deepEqual(await pushResponse(waker, { type: 'push.wake', targetId: person.id }), { type: 'hub.pong' });
+  }
+  assert.deepEqual(calls, ['token-1', 'token-2'], 'the first device, offline the longest, was dropped');
 });
