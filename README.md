@@ -153,8 +153,12 @@ On every device that should meet through this relay:
 2. Tap **Relay server** at the bottom, enter the full address including the path, for example
    `wss://relay.example.com/v2/hub`, and tap **Reconnect**. **Internet connection** turns on and shows
    **Relay connected**.
-3. All devices that should reach each other use the same relay address.
-4. To pair, one device shows its six-digit code; type it on the other device within 10 minutes and tap **Pair**.
+3. If the relay has file storage on (section 7), enter its access code in **Access code (optional)** below the address
+   and tap **Save**. Or paste the address with the code, `wss://relay.example.com/v2/hub#code=<code>`, into the address
+   box: the app splits it. The label then reads **Access code works**. Your other paired devices pick the code up
+   automatically.
+4. All devices that should reach each other use the same relay address.
+5. To pair, one device shows its six-digit code; type it on the other device within 10 minutes and tap **Pair**.
 
 Anyone who knows the address can register devices on your relay. They still can't read anything, and your devices only
 accept the devices they have paired with, but share the address only with people you trust.
@@ -189,7 +193,13 @@ group files go straight from device to device as before.
   the downloaders' IP addresses. It does not see file names, contents, types or who is in the group. As operator you can
   delete a file or refuse to serve it, which stops downloads but cannot break secrecy or integrity.
 
-To turn it on, give the service a private directory it may write to and set the variables:
+To turn it on, first make an access code:
+
+```bash
+openssl rand -hex 8 | sed 's/..../&-/g; s/-$//'
+```
+
+It prints something like `3f9a-0c1d-7b42-e815`. Then give the service a private directory it may write to and set the variables:
 
 ```bash
 sudo systemctl edit openbullet-relay
@@ -200,12 +210,22 @@ sudo systemctl edit openbullet-relay
 StateDirectory=openbullet-relay
 StateDirectoryMode=0700
 Environment=HUB_BLOB_DIR=/var/lib/openbullet-relay/blobs
-Environment=HUB_BLOB_ACCESS_CODE=<a code you give only to your own people>
+Environment=HUB_BLOB_ACCESS_CODE=<the code you just made>
 ```
 
 Then add the `/v2/blobs` block to the reverse proxy (it is in `deploy/Caddyfile.example`, commented out), reload the
 proxy and restart the relay. `/health` now lists `"blobs"` in `features`. Without the proxy route, uploads fail and the
 apps fall back to sending directly.
+
+To look the code up later, for example for someone new:
+
+```bash
+sudo systemctl cat openbullet-relay | grep HUB_BLOB_ACCESS_CODE
+```
+
+If you set it in a file named by `EnvironmentFile=` instead, it is in that file. To change the code, run
+`sudo systemctl edit openbullet-relay` again, replace the value, restart the relay and enter the new code on every device;
+a device that still has the old one sends group files directly until it gets the new code.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -215,7 +235,7 @@ apps fall back to sending directly.
 | `HUB_BLOB_DEVICE_QUOTA_BYTES` | `5368709120` | Unexpired files per device in total (5 GB). |
 | `HUB_BLOB_TOTAL_BYTES` | `42949672960` | All files in total (40 GB). |
 | `HUB_BLOB_DISK_WATERMARK` | `0.85` | Refuse new files once the disk holding the directory is this full. |
-| `HUB_BLOB_ACCESS_CODE` | unset | Access code, **required for storage**. With `HUB_BLOB_DIR` set but no code, storage stays off and the relay says why in its log. The app must have the same code in its Internet settings to upload; downloads don't need it. |
+| `HUB_BLOB_ACCESS_CODE` | unset | Access code, **required for storage**. With `HUB_BLOB_DIR` set but no code, storage stays off and the relay says why in its log. The app must have the same code in its relay settings (**Access code**) to upload; downloads don't need it. |
 
 Any device that can reach the relay can register, and device identities cost nothing to make, so the per-device quota
 doesn't stop someone who keeps making new identities. That is why storage needs an access code: without one, anyone who

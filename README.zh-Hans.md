@@ -130,8 +130,9 @@ curl https://relay.example.com/health
 
 1. 打开 **添加设备**。
 2. 点底部的 **中继服务器**，填入带路径的完整地址，例如 `wss://relay.example.com/v2/hub`，再点 **重新连接**。**互联网连接** 会打开，并显示 **中继已连接**。
-3. 要互相连通的设备，都填同一个中继地址。
-4. 配对时，一台设备显示六位配对码，在另一台设备上 10 分钟内输入，然后点 **配对**。
+3. 中继开了文件暂存（见第 7 节）时，在地址下方的 **接入码（选填）** 里填入接入码，再点 **保存**；也可以把带码的地址 `wss://relay.example.com/v2/hub#code=接入码` 直接粘贴进地址框，App 会自动拆开。标题旁显示 **接入码有效** 就好了。你已配对的其他设备会自动同步这个码。
+4. 要互相连通的设备，都填同一个中继地址。
+5. 配对时，一台设备显示六位配对码，在另一台设备上 10 分钟内输入，然后点 **配对**。
 
 知道地址的人都能在你的中继上登记设备。他们依然读不到任何内容，你的设备也只接受已配对的设备；但还是请只把地址告诉信任的人。
 
@@ -157,7 +158,13 @@ curl https://relay.example.com/health
 - 文件被改、少块、换序或截断，接收设备解密时都会发现，解密后还会核对签名消息里的 SHA-256。中继只保存下载令牌的 SHA-256。
 - 中继能看到：哪台设备上传、密文大小、上传和到期时间、下载次数和下载方 IP；看不到文件名、内容、类型和群成员名单。运营者能删除或拒绝提供文件，这会让人下载不到，但影响不了保密和完整。
 
-开启方法：给服务一个可以写入的私有目录，并设置变量：
+开启方法：先生成一个接入码：
+
+```bash
+openssl rand -hex 8 | sed 's/..../&-/g; s/-$//'
+```
+
+会输出类似 `3f9a-0c1d-7b42-e815` 的码。然后给服务一个可以写入的私有目录，并设置变量：
 
 ```bash
 sudo systemctl edit openbullet-relay
@@ -168,10 +175,18 @@ sudo systemctl edit openbullet-relay
 StateDirectory=openbullet-relay
 StateDirectoryMode=0700
 Environment=HUB_BLOB_DIR=/var/lib/openbullet-relay/blobs
-Environment=HUB_BLOB_ACCESS_CODE=<只告诉自己人的接入码>
+Environment=HUB_BLOB_ACCESS_CODE=<刚才生成的接入码>
 ```
 
 然后给反向代理加上 `/v2/blobs` 这一段（在 `deploy/Caddyfile.example` 里，默认注释掉了），重新加载代理并重启中继。`/health` 的 `features` 里会多出 `"blobs"`。没加这条路由时，上传会失败，App 自动改为直接发送。
+
+以后要查接入码（比如给新来的人）：
+
+```bash
+sudo systemctl cat openbullet-relay | grep HUB_BLOB_ACCESS_CODE
+```
+
+如果是写在 `EnvironmentFile=` 指定的文件里，就在那个文件里。要换码：再运行一次 `sudo systemctl edit openbullet-relay`，改掉这一行，重启中继，再在每台设备上填新码；还拿着旧码的设备在换上新码之前，群文件改为直接发送。
 
 | 变量 | 默认值 | 作用 |
 | --- | --- | --- |
@@ -181,7 +196,7 @@ Environment=HUB_BLOB_ACCESS_CODE=<只告诉自己人的接入码>
 | `HUB_BLOB_DEVICE_QUOTA_BYTES` | `5368709120` | 每台设备未到期文件合计上限（5 GB）。 |
 | `HUB_BLOB_TOTAL_BYTES` | `42949672960` | 全部文件合计上限（40 GB）。 |
 | `HUB_BLOB_DISK_WATERMARK` | `0.85` | 暂存目录所在磁盘用到这个比例就拒收新文件。 |
-| `HUB_BLOB_ACCESS_CODE` | 不设置 | 接入码，**开暂存必须设**。设了 `HUB_BLOB_DIR` 却没设它，暂存不会开启，中继在日志里说明原因。App 要在“互联网设置”里填同一个码才能上传；下载不需要。 |
+| `HUB_BLOB_ACCESS_CODE` | 不设置 | 接入码，**开暂存必须设**。设了 `HUB_BLOB_DIR` 却没设它，暂存不会开启，中继在日志里说明原因。App 要在中继设置的 **接入码** 里填同一个码才能上传；下载不需要。 |
 
 能连上中继的设备都能登记，设备身份随手就能生成，每台设备的上限挡不住不断换身份的人。所以暂存必须设接入码：不设的话，任何找到你中继的人都能把磁盘占满。接入码只告诉自己人：把地址写成 `wss://relay.example.com/v2/hub#code=接入码` 发给对方，粘贴到 App 的中继地址框即可（App 里也能复制带接入码的地址），他自己的其他设备会自动同步。超限、磁盘满或接入码不对时，中继明确拒收，App 改为直接发送。到期文件和 6 小时内没提交完的上传每 10 分钟清理一次；重启后中继按暂存目录重建索引。
 
