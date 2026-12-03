@@ -21,6 +21,9 @@ Environment=HUB_TRUST_PROXY_LOOPBACK=1
 #   StateDirectoryMode=0700
 #   Environment=HUB_BLOB_DIR=/var/lib/openbullet-relay/blobs
 
+# Optional offline push forwarding (README, section 7):
+#   Environment=HUB_PUSH_GATEWAY=on
+
 # A throwaway system user that can read the code and write nothing.
 DynamicUser=yes
 NoNewPrivileges=yes

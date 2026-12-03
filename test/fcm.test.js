@@ -43,10 +43,12 @@ async function fixture(t, { authStatus = 200, sendStatus = 200, authBody } = {})
   return { sender, credentialFile, publicKey, requests, destinations };
 }
 
-test('FCM signs the official OAuth assertion and sends only a high priority wake hint', async t => {
+const DATA = { m: '7f0c3a52-8d1e-4a8b-9f0e-1c2d3e4f5a6b', i: 0, n: 2, b: 'c2VhbGVk' };
+
+test('FCM signs the official OAuth assertion and sends the encrypted chunk as high priority data', async t => {
   const context = await fixture(t);
   const now = 1700000000123;
-  await context.sender({ now: () => now })('private-device-token');
+  assert.equal(await context.sender({ now: () => now })('private-device-token', DATA), 202);
   const oauth = context.requests[0];
   assert.equal(oauth.path, '/oauth');
   assert.match(oauth.headers['content-type'], /^application\/x-www-form-urlencoded/);
@@ -62,7 +64,7 @@ test('FCM signs the official OAuth assertion and sends only a high priority wake
   const sent = context.requests[1];
   assert.equal(sent.headers.authorization, 'Bearer private-access-token');
   assert.deepEqual(JSON.parse(sent.body), { message: { token: 'private-device-token',
-    data: { type: 'openbullet.wake' }, android: { priority: 'HIGH' } } });
+    data: { m: DATA.m, i: '0', n: '2', b: DATA.b }, android: { priority: 'HIGH', ttl: '604800s' } } });
   assert.deepEqual(context.destinations, ['https://oauth2.googleapis.com/token',
     'https://fcm.googleapis.com/v1/projects/test-project/messages:send']);
 });
@@ -71,58 +73,56 @@ test('FCM reuses an access token and refreshes it near expiry', async t => {
   const context = await fixture(t);
   let now = 1700000000000;
   const send = context.sender({ now: () => now });
-  await send('device-one'); await send('device-two');
-  now += 3539000; await send('device-three');
+  await send('device-one', DATA); await send('device-two', DATA);
+  now += 3539000; await send('device-three', DATA);
   assert.equal(context.requests.filter(row => row.path === '/oauth').length, 1);
-  now += 2000; await send('device-four');
+  now += 2000; await send('device-four', DATA);
   assert.equal(context.requests.filter(row => row.path === '/oauth').length, 2);
   assert.equal(context.requests.filter(row => row.path === '/send').length, 4);
 });
 
-test('concurrent FCM wakes share one OAuth exchange', async t => {
+test('concurrent FCM pushes share one OAuth exchange', async t => {
   const context = await fixture(t);
   const send = context.sender();
-  await Promise.all(['one', 'two', 'three'].map(token => send(token)));
+  await Promise.all(['one', 'two', 'three'].map(token => send(token, DATA)));
   assert.equal(context.requests.filter(row => row.path === '/oauth').length, 1);
   assert.equal(context.requests.filter(row => row.path === '/send').length, 3);
 });
 
-test('OAuth HTTP and malformed responses expose only a fixed authentication error', async t => {
+test('OAuth HTTP and malformed responses only report unavailable', async t => {
   for (const options of [{ authStatus: 401, authBody: 'private-service-response' },
     { authBody: 'private-invalid-json' }, { authBody: '{"access_token":"private-access-token","expires_in":0}' }]) {
     const context = await fixture(t, options);
-    await assert.rejects(context.sender()('private-device-token'), error => {
-      assert.equal(error.code, 'FCM_AUTH_FAILED'); assert.equal(error.message, 'FCM_AUTH_FAILED');
-      assert.equal(error.cause, undefined); return true;
-    });
+    assert.equal(await context.sender()('private-device-token', DATA), 503);
     assert.equal(context.requests.filter(row => row.path === '/send').length, 0);
   }
 });
 
-test('FCM HTTP and network failures expose only a fixed send error', async t => {
-  const context = await fixture(t, { sendStatus: 503 });
-  await assert.rejects(context.sender()('private-device-token'), error => {
-    assert.equal(error.code, 'FCM_SEND_FAILED'); assert.equal(error.message, 'FCM_SEND_FAILED');
-    assert.equal(error.cause, undefined); return true;
-  });
+test('FCM results map to gateway codes without exposing service responses', async t => {
+  for (const [sendStatus, expected] of [[503, 503], [404, 410], [429, 429], [400, 503]]) {
+    const context = await fixture(t, { sendStatus });
+    assert.equal(await context.sender()('private-device-token', DATA), expected);
+  }
+  const context = await fixture(t);
   const send = context.sender({ fetch: async (url, options) => {
     if (url === 'https://oauth2.googleapis.com/token') {
       return new Response('{"access_token":"private-access-token","expires_in":3600}');
     }
     throw new Error('private-device-token private-access-token private-service-response');
   } });
-  await assert.rejects(send('private-device-token'), { code: 'FCM_SEND_FAILED', message: 'FCM_SEND_FAILED' });
+  assert.equal(await send('private-device-token', DATA), 503);
+  assert.equal(await context.sender()('', DATA), 410);
 });
 
 test('invalid credentials and OAuth network errors never expose key material', async t => {
   const context = await fixture(t);
   await fs.writeFile(context.credentialFile, '{"private_key":"private-key-material"');
-  await assert.rejects(context.sender()('private-device-token'), { code: 'FCM_AUTH_FAILED', message: 'FCM_AUTH_FAILED' });
+  assert.equal(await context.sender()('private-device-token', DATA), 503);
   await fs.writeFile(context.credentialFile, JSON.stringify({ type: 'service_account',
     client_email: 'wake@example.invalid', private_key: 'private-key-material' }));
-  await assert.rejects(context.sender()('private-device-token'), { code: 'FCM_AUTH_FAILED', message: 'FCM_AUTH_FAILED' });
+  assert.equal(await context.sender()('private-device-token', DATA), 503);
   assert.equal(context.requests.length, 0);
   const valid = await fixture(t);
   const send = valid.sender({ fetch: async () => { throw new Error('private-key-material private-access-token'); } });
-  await assert.rejects(send('private-device-token'), { code: 'FCM_AUTH_FAILED', message: 'FCM_AUTH_FAILED' });
+  assert.equal(await send('private-device-token', DATA), 503);
 });

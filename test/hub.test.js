@@ -380,7 +380,6 @@ test('the relay keeps no state: a restart forgets nothing it needs and writes no
   const a = await connect(first, alice);
   const b = await connect(first, bob);
   await pair(a, b);
-  await registerPush(b, 'device-b-token');
   a.ws.terminate();
   b.ws.terminate();
   await new Promise((resolve) => first.server.close(resolve));
@@ -622,181 +621,112 @@ test('invalid or multiple real IP values fall back to the socket address', async
   }
 });
 
-async function pushResponse(client, message) {
-  client.send(message); client.send({ type: 'hub.ping' });
-  const response = await client.next();
-  if (response.type !== 'hub.pong') assert.deepEqual(await client.next(), { type: 'hub.pong' });
-  return response;
+const UUID = '7f0c3a52-8d1e-4a8b-9f0e-1c2d3e4f5a6b';
+const pushFrame = (targetId, extra = {}) => ({ type: 'push.send', targetId, credential: 'Y3JlZGVudGlhbA',
+  messageId: UUID, index: 0, total: 1, body: 'c2VhbGVk', ...extra });
+
+function fakeGateway(statusFor = () => 202, local = false) {
+  const calls = [];
+  return { calls, local, deliver: async request => { calls.push(request); return { status: statusFor(request) }; } };
 }
 
-async function registerPush(client, token, extra = {}) {
-  assert.deepEqual(await pushResponse(client, { type: 'push.register', token, ...extra }), { type: 'push.registered' });
-}
-
-test('push blocked sources cannot wake through either entry while other paired sources can', async t => {
-  let now = 1700000000000;
-  t.mock.method(Date, 'now', () => now);
-  const calls = [];
-  const hub = await start(t, { sendWake: async token => { calls.push(token); } });
-  const a = await connect(hub, identity()), b = await connect(hub, identity()), c = await connect(hub, identity());
-  await pair(a, b); await pair(c, b);
-  await registerPush(b, 'device-b-token', { blockedPeerIds: [a.person.id] });
-  await registerPush(a, 'device-a-token', { deviceId: b.person.id, blockedPeerIds: [] });
-  assert.deepEqual(await pushResponse(a, { type: 'push.wake', targetId: b.person.id }), { type: 'hub.pong' });
-  assert.deepEqual(calls, []);
-  assert.deepEqual(await pushResponse(c, { type: 'push.wake', targetId: b.person.id }), { type: 'hub.pong' });
-  assert.deepEqual(calls, ['device-b-token']);
-  await registerPush(b, 'device-b-token', { blockedPeerIds: [] });
-  now += 10000;
-  assert.deepEqual(await pushResponse(a, { type: 'push.wake', targetId: b.person.id }), { type: 'hub.pong' });
-  assert.deepEqual(calls, ['device-b-token', 'device-b-token']);
-  await registerPush(b, 'device-b-token', { blockedPeerIds: [a.person.id] });
-  const disconnected = closed(b.ws); b.ws.terminate(); await disconnected;
-  a.send({ type: 'peer.query', peerIds: [b.person.id] }); await a.next();
-  now += 10000;
-  for (const client of [a, c]) {
-    const streamId = crypto.randomBytes(16).toString('hex');
-    client.send({ type: 'stream.open', streamId, targetId: b.person.id });
-    assert.deepEqual(await client.next(), { type: 'stream.error', error: 'PEER_OFFLINE', streamId });
-    assert.equal(calls.length, client === a ? 2 : 3);
-  }
-});
-
-test('push tokens and blocklists live only in memory and are forgotten on restart', async t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openbullet-push-blocks-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const stateFile = path.join(root, 'pairs.json'), alice = identity(), bob = identity(), charlie = identity();
-  const firstCalls = [];
-  const first = await start(t, { stateFile, sendWake: async token => { firstCalls.push(token); } });
-  const a = await connect(first, alice), b = await connect(first, bob), c = await connect(first, charlie);
-  await registerPush(b, 'device-b-token', { blockedPeerIds: [alice.id] });
-  // 设备离线后令牌仍在内存里，供唤醒使用。
-  const disconnected = closed(b.ws); b.ws.terminate(); await disconnected;
-  assert.deepEqual(await pushResponse(a, { type: 'push.wake', targetId: bob.id }), { type: 'hub.pong' });
-  assert.deepEqual(await pushResponse(c, { type: 'push.wake', targetId: bob.id }), { type: 'hub.pong' });
-  assert.deepEqual(firstCalls, ['device-b-token']);
-  assert.equal(fs.existsSync(stateFile), false);
-  a.ws.terminate(); c.ws.terminate(); await new Promise(resolve => first.server.close(resolve));
-  const calls = [];
-  const second = await start(t, { stateFile, sendWake: async token => { calls.push(token); } });
-  const c2 = await connect(second, charlie);
-  assert.deepEqual(await pushResponse(c2, { type: 'push.wake', targetId: bob.id }), { type: 'hub.pong' });
-  assert.deepEqual(calls, []);
-  assert.equal(fs.existsSync(stateFile), false);
-});
-
-test('push blocklists validate the array limit and every identity', async t => {
-  const hub = await start(t), a = await connect(hub, identity());
-  for (const blockedPeerIds of [null, 'invalid', {}, ['invalid'], [123], Array(1025).fill(a.person.id)]) {
-    assert.deepEqual(await pushResponse(a, { type: 'push.register', token: 'device-a-token', blockedPeerIds }),
-      { type: 'hub.error', error: 'INVALID_PUSH_BLOCKED_PEERS' });
-  }
-  await registerPush(a, 'device-a-token', { blockedPeerIds: Array(1024).fill(a.person.id) });
-});
-
-test('push registration requires a signed device and cannot replace another device token', async t => {
-  const calls = [];
-  const hub = await start(t, { sendWake: async token => { calls.push(token); } });
-  const unauthenticated = await connect(hub, identity(), false);
-  for (const type of ['push.register', 'push.wake']) {
-    unauthenticated.send({ type, token: 'forged-token', targetId: identity().id });
-    assert.equal((await unauthenticated.next()).error, 'UNAUTHENTICATED');
-  }
-  const a = await connect(hub, identity()), b = await connect(hub, identity());
-  await pair(a, b);
-  await registerPush(b, 'device-b-token');
-  await registerPush(a, 'device-a-token', { deviceId: b.person.id, targetId: b.person.id });
-  assert.deepEqual(await pushResponse(a, { type: 'push.wake', targetId: b.person.id }), { type: 'hub.pong' });
-  assert.deepEqual(await pushResponse(b, { type: 'push.wake', targetId: a.person.id }), { type: 'hub.pong' });
-  assert.deepEqual(calls, ['device-b-token', 'device-a-token']);
-});
-
-test('push registration validates tokens and null removes only the current device token', async t => {
-  const calls = [];
-  const hub = await start(t, { sendWake: async token => { calls.push(token); } });
-  const a = await connect(hub, identity()), b = await connect(hub, identity());
-  await pair(a, b);
-  for (const token of [undefined, '', ' ', 'a b', 'a\nb', 'a\0b', 'x'.repeat(4097), false, 123, {}]) {
-    assert.deepEqual(await pushResponse(a, { type: 'push.register', token }), { type: 'hub.error', error: 'INVALID_PUSH_TOKEN' });
-  }
-  await registerPush(a, 'x'.repeat(4096));
-  await registerPush(b, 'device-b-token');
-  await registerPush(a, null, { deviceId: b.person.id });
-  assert.deepEqual(await pushResponse(b, { type: 'push.wake', targetId: a.person.id }), { type: 'hub.pong' });
-  assert.deepEqual(await pushResponse(a, { type: 'push.wake', targetId: b.person.id }), { type: 'hub.pong' });
-  assert.deepEqual(calls, ['device-b-token']);
-});
-
-test('push wake rejects invalid targets and wakes any registered device without exposing its token', async t => {
-  const calls = [];
-  const hub = await start(t, { sendWake: async token => { calls.push(token); } });
-  const a = await connect(hub, identity()), b = await connect(hub, identity());
-  await registerPush(b, 'private-device-token');
-  for (const targetId of [a.person.id, 'invalid', {}]) {
-    assert.deepEqual(await pushResponse(a, { type: 'push.wake', targetId }), { type: 'hub.error', error: 'INVALID_TARGET' });
-  }
-  assert.deepEqual(await pushResponse(a, { type: 'push.wake', targetId: b.person.id }), { type: 'hub.pong' });
-  assert.deepEqual(calls, ['private-device-token']);
-});
-
-test('push wake shares a target cooldown with offline streams and sender failures do not affect the hub', async t => {
-  let now = 1700000000000;
-  t.mock.method(Date, 'now', () => now);
-  const calls = [];
-  const hub = await start(t, { sendWake: async token => { calls.push(token); throw new Error('private-sender-result'); } });
-  const a = await connect(hub, identity()), b = await connect(hub, identity()), c = await connect(hub, identity());
-  await pair(a, b); await pair(a, c);
-  await registerPush(b, 'device-b-token'); await registerPush(c, 'device-c-token');
-  const disconnected = closed(b.ws); b.ws.terminate(); await disconnected;
-  a.send({ type: 'peer.query', peerIds: [b.person.id] });
-  assert.deepEqual((await a.next()).peers, { [b.person.id]: { online: false } });
-  const offlineStream = async () => {
-    const streamId = crypto.randomBytes(16).toString('hex');
-    a.send({ type: 'stream.open', streamId, targetId: b.person.id });
-    assert.deepEqual(await a.next(), { type: 'stream.error', error: 'PEER_OFFLINE', streamId });
-  };
-  assert.deepEqual(await pushResponse(a, { type: 'push.wake', targetId: b.person.id }), { type: 'hub.pong' });
-  await offlineStream();
-  now += 9999;
-  assert.deepEqual(await pushResponse(a, { type: 'push.wake', targetId: b.person.id }), { type: 'hub.pong' });
-  assert.deepEqual(calls, ['device-b-token']);
-  now++;
-  await offlineStream();
-  assert.deepEqual(await pushResponse(a, { type: 'push.wake', targetId: c.person.id }), { type: 'hub.pong' });
-  assert.deepEqual(calls, ['device-b-token', 'device-b-token', 'device-c-token']);
-  await stream(a, c);
-  assert.equal(calls.length, 3);
-});
-
-test('push registration and paired wake keep working when no sender is configured', async t => {
+test('push.send without a gateway reports unavailable and the hub does not advertise push', async t => {
   const hub = await start(t);
-  const a = await connect(hub, identity()), b = await connect(hub, identity());
-  await pair(a, b); await registerPush(b, 'device-b-token');
-  assert.deepEqual(await pushResponse(a, { type: 'push.wake', targetId: b.person.id }), { type: 'hub.pong' });
-  await stream(a, b);
+  const a = await connect(hub, identity()), b = identity();
+  a.send(pushFrame(b.id));
+  assert.deepEqual(await a.next(), { type: 'push.sent', messageId: UUID, index: 0, result: 'unavailable' });
+  const health = await fetch(hub.url.replace('ws://', 'http://').replace('/v2/hub', '/health')).then(r => r.json());
+  assert.equal(health.features.includes('push'), false);
 });
 
-test('FCM startup enables the adapter only when both environment values are present', t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openbullet-fcm-startup-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const capture = path.join(root, 'sender.json'), preload = path.join(root, 'preload.js');
-  fs.writeFileSync(preload, `const fs=require('node:fs'),Module=require('node:module'),load=Module._load;
-Module._load=function(id,parent,...args){if(id==='./fcm'){return{createFcmSender(options){fs.writeFileSync(${JSON.stringify(capture)},JSON.stringify(options));return async()=>{};}};}return load.call(this,id,parent,...args);};
-setImmediate(()=>process.exit(0));`);
-  for (const values of [{}, { OPENBULLET_FCM_PROJECT_ID: 'test-project' },
-    { OPENBULLET_FCM_CREDENTIALS: '/unused-service-account.json' },
-    { OPENBULLET_FCM_PROJECT_ID: 'test-project', OPENBULLET_FCM_CREDENTIALS: '/unused-service-account.json' }]) {
-    const env = { ...process.env, PORT: '0', HOST: '127.0.0.1', HUB_STATE_FILE: path.join(root, 'pairs.json') };
-    delete env.OPENBULLET_FCM_PROJECT_ID; delete env.OPENBULLET_FCM_CREDENTIALS;
-    fs.rmSync(capture, { force: true });
-    const result = spawnSync(process.execPath, ['--require', preload, path.join(__dirname, '..', 'index.js')],
-      { env: { ...env, ...values }, encoding: 'utf8', timeout: 3000 });
-    assert.equal(result.status, 0, result.stderr);
-    if (Object.keys(values).length === 2) {
-      assert.deepEqual(JSON.parse(fs.readFileSync(capture, 'utf8')),
-        { projectId: 'test-project', credentialFile: '/unused-service-account.json' });
-    } else { assert.equal(fs.existsSync(capture), false); }
+test('push.send forwards the authenticated sender to the gateway and maps every result', async t => {
+  const results = { 'YWNjZXB0': 202, 'Z29uZQ': 410, 'Zm9yZ2Vk': 403, 'bGltaXQ': 429, 'ZG93bg': 503 };
+  const gateway = fakeGateway(request => results[request.credential]);
+  const hub = await start(t, { pushGateway: gateway });
+  const sender = identity();
+  const a = await connect(hub, sender, false);
+  a.send(a.registration());
+  const registered = await a.next(msg => msg.type === 'hub.registered');
+  assert.equal(registered.push, true);
+  const offline = identity(); // 收件设备从没连过这个中继：中继不需要任何登记。
+  for (const [credential, result] of [['YWNjZXB0', 'accepted'], ['Z29uZQ', 'invalid'], ['Zm9yZ2Vk', 'invalid'],
+    ['bGltaXQ', 'limited'], ['ZG93bg', 'unavailable']]) {
+    a.send(pushFrame(offline.id, { credential, senderId: identity().id, requestId: `r-${credential}` }));
+    assert.deepEqual(await a.next(), { type: 'push.sent', messageId: UUID, index: 0, result, requestId: `r-${credential}` });
   }
+  assert.equal(gateway.calls.length, 5);
+  for (const call of gateway.calls) {
+    assert.equal(call.senderId, sender.id); // 不信任帧里自带的 senderId。
+    assert.equal(call.targetId, offline.id);
+  }
+  const health = await fetch(hub.url.replace('ws://', 'http://').replace('/v2/hub', '/health')).then(r => r.json());
+  assert.equal(health.features.includes('push'), true);
+});
+
+test('push.send validates every field and requires a signed device', async t => {
+  const gateway = fakeGateway();
+  const hub = await start(t, { pushGateway: gateway });
+  const unauthenticated = await connect(hub, identity(), false);
+  unauthenticated.send(pushFrame(identity().id));
+  assert.equal((await unauthenticated.next()).error, 'UNAUTHENTICATED');
+  const a = await connect(hub, identity()), target = identity().id;
+  for (const extra of [{ targetId: a.person.id }, { targetId: 'invalid' }, { messageId: 'not-a-uuid' }, { index: 1 }, { total: 0 },
+    { total: 9, index: 0 }, { index: -1 }, { body: 'not base64!' }, { body: '' }, { body: 'x'.repeat(4001) },
+    { credential: 123 }, { credential: 'x'.repeat(4097) }]) {
+    a.send(pushFrame(extra.targetId ?? target, extra));
+    assert.equal((await a.next()).error, 'INVALID_PUSH', JSON.stringify(extra).slice(0, 80));
+  }
+  assert.equal(gateway.calls.length, 0);
+});
+
+test('push.send is limited per sender and target pair but an eight chunk message always fits', async t => {
+  let now = 1700000000000;
+  t.mock.method(Date, 'now', () => now);
+  const gateway = fakeGateway();
+  const hub = await start(t, { pushGateway: gateway });
+  const a = await connect(hub, identity()), b = identity().id, c = identity().id;
+  const results = [];
+  for (let n = 0; n < 61; n++) {
+    a.send(pushFrame(b, { index: n % 8, total: 8 }));
+    results.push((await a.next()).result);
+  }
+  assert.deepEqual(results.slice(0, 60), Array(60).fill('accepted'));
+  assert.equal(results[60], 'limited');
+  a.send(pushFrame(c)); assert.equal((await a.next()).result, 'accepted');
+  now += 60_001;
+  a.send(pushFrame(b)); assert.equal((await a.next()).result, 'accepted');
+});
+
+test('old push registration and wake frames are gone and offline streams wake nobody', async t => {
+  const gateway = fakeGateway();
+  const hub = await start(t, { pushGateway: gateway });
+  const a = await connect(hub, identity()), b = await connect(hub, identity());
+  await pair(a, b);
+  for (const type of ['push.register', 'push.wake']) {
+    a.send({ type, token: 'private-token', targetId: b.person.id });
+    assert.equal((await a.next()).type, 'hub.error');
+  }
+  const disconnected = closed(b.ws); b.ws.terminate(); await disconnected;
+  const streamId = crypto.randomBytes(16).toString('hex');
+  a.send({ type: 'stream.open', streamId, targetId: b.person.id });
+  assert.deepEqual(await a.next(), { type: 'stream.error', error: 'PEER_OFFLINE', streamId });
+  assert.equal(gateway.calls.length, 0);
+});
+
+test('the local gateway accepts relayed pushes over HTTPS and only answers with a status code', async t => {
+  const gateway = fakeGateway(() => 202, true);
+  const hub = await start(t, { pushGateway: gateway });
+  const url = hub.url.replace('ws://', 'http://').replace('/v2/hub', '/v2/push');
+  const body = JSON.stringify({ credential: 'Y3JlZA', targetId: identity().id, senderId: identity().id, messageId: UUID, index: 0, total: 1, body: 'Yg' });
+  let response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+  assert.equal(response.status, 202); assert.equal(await response.text(), '');
+  assert.equal(gateway.calls.length, 1);
+  assert.equal((await fetch(url)).status, 405);
+  assert.equal((await fetch(url, { method: 'POST', body: '{' })).status, 400);
+  assert.equal((await fetch(url, { method: 'POST', body: 'x'.repeat(17 * 1024) }).catch(() => ({ status: 413 }))).status, 413);
+  const forwarding = await start(t, { pushGateway: fakeGateway(() => 202, false) });
+  const other = forwarding.url.replace('ws://', 'http://').replace('/v2/hub', '/v2/push');
+  assert.equal((await fetch(other, { method: 'POST', body })).status, 404);
 });
 
 // 2026-11-29（R3）：每个来源地址的连接数有上限，在升级握手时就拒绝；断开一条又能连。
@@ -815,15 +745,9 @@ test('each source address gets a bounded number of connections', async (t) => {
   await connect(hub, identity());
 });
 
-test('ping floods are cut off and presence and push registration are rate limited', async (t) => {
+test('ping floods are cut off and presence queries are rate limited', async (t) => {
   const hub = await start(t);
   const a = await connect(hub, identity());
-  for (let index = 0; index < 30; index++) {
-    a.send({ type: 'push.register', token: `token-${index}` });
-    assert.equal((await a.next()).type, 'push.registered');
-  }
-  a.send({ type: 'push.register', token: 'one-too-many' });
-  assert.equal((await a.next()).error, 'RATE_LIMITED');
   for (let index = 0; index < 120; index++) {
     a.send({ type: 'peer.query', peerIds: [], requestId: String(index) });
     assert.equal((await a.next()).type, 'peer.status');
@@ -834,45 +758,4 @@ test('ping floods are cut off and presence and push registration are rate limite
   const whenClosed = closed(b.ws);
   for (let index = 0; index < 121; index++) b.send({ type: 'hub.ping' });
   assert.equal(await whenClosed, 1008);
-});
-
-test('push tokens of devices gone for longer than the retention period no longer wake them', async (t) => {
-  let now = 1700000000000;
-  t.mock.method(Date, 'now', () => now);
-  const calls = [];
-  const day = 24 * 3600_000;
-  const hub = await start(t, { sendWake: async (token) => { calls.push(token); }, pushRetentionMs: 30 * day });
-  const a = await connect(hub, identity()), b = await connect(hub, identity());
-  await registerPush(b, 'device-b-token');
-  const disconnected = closed(b.ws); b.ws.terminate(); await disconnected;
-  a.send({ type: 'peer.query', peerIds: [b.person.id] });
-  assert.deepEqual((await a.next()).peers, { [b.person.id]: { online: false } }, 'the relay has seen it go');
-  now += 29 * day;
-  assert.deepEqual(await pushResponse(a, { type: 'push.wake', targetId: b.person.id }), { type: 'hub.pong' });
-  assert.deepEqual(calls, ['device-b-token'], 'still woken within the retention period');
-  now += 2 * day;
-  assert.deepEqual(await pushResponse(a, { type: 'push.wake', targetId: b.person.id }), { type: 'hub.pong' });
-  assert.deepEqual(calls, ['device-b-token']);
-});
-
-test('when push storage is full the device offline the longest makes room', async (t) => {
-  let now = 1700000000000;
-  t.mock.method(Date, 'now', () => now);
-  const calls = [];
-  const hub = await start(t, { sendWake: async (token) => { calls.push(token); }, maxPushDevices: 2 });
-  const waker = await connect(hub, identity());
-  const people = [identity(), identity(), identity()];
-  for (const [index, person] of people.entries()) {
-    const client = await connect(hub, person);
-    await registerPush(client, `token-${index}`);
-    const disconnected = closed(client.ws); client.ws.terminate(); await disconnected;
-    waker.send({ type: 'peer.query', peerIds: [person.id] });
-    assert.deepEqual((await waker.next()).peers, { [person.id]: { online: false } });
-    now += 1000;
-  }
-  for (const person of people) {
-    now += 20_000;
-    assert.deepEqual(await pushResponse(waker, { type: 'push.wake', targetId: person.id }), { type: 'hub.pong' });
-  }
-  assert.deepEqual(calls, ['token-1', 'token-2'], 'the first device, offline the longest, was dropped');
 });

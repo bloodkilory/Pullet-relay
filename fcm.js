@@ -50,18 +50,25 @@ function createFcmSender({ projectId, credentialFile, fetch = globalThis.fetch, 
     return authenticating;
   }
 
-  return async function sendWake(token) {
-    if (typeof token !== 'string' || !token.trim()) throw failure('FCM_SEND_FAILED');
-    const access = await accessToken();
+  // 发一片推送：高优先级 data 消息（不带 notification 块，由应用解密后自己弹通知）。返回 HTTP 风格结果码：
+  // 202 已交给 FCM；410 令牌失效（发送方删掉凭证）；429 限流；503 其他失败。
+  return async function sendPush(token, data) {
+    if (typeof token !== 'string' || !token.trim()) return 410;
+    let access;
+    try { access = await accessToken(); } catch (_) { return 503; }
     try {
       const response = await fetch(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/messages:send`, {
         method: 'POST', headers: { authorization: `Bearer ${access}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ message: { token, data: { type: 'openbullet.wake' }, android: { priority: 'HIGH' } } }),
+        body: JSON.stringify({ message: { token, data: Object.fromEntries(Object.entries(data).map(([k, v]) => [k, String(v)])),
+          android: { priority: 'HIGH', ttl: '604800s' } } }),
         signal: AbortSignal.timeout(10000),
       });
       await response.body?.cancel();
-      if (!response.ok) throw new Error('SEND_REJECTED');
-    } catch (_) { throw failure('FCM_SEND_FAILED'); }
+      if (response.ok) return 202;
+      if (response.status === 404) return 410;
+      if (response.status === 429) return 429;
+      return 503;
+    } catch (_) { return 503; }
   };
 }
 

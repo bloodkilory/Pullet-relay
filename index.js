@@ -19,58 +19,26 @@ const INBOUND_STREAMS = 64;
 // 同一来源地址（不论多少个身份）最多占一台设备的入站额度的四分之一。
 const INBOUND_STREAMS_PER_ADDRESS = 16;
 const MAX_STREAMS = 2048;
-// 推送令牌和屏蔽名单在设备离线后保留，用来唤醒它；离线超过 30 天才清掉，总条数也有上限，免得随手生成的身份把内存撑大。
 // 配对码猜错：同一地址 10 分钟里错 5 次，这 10 分钟内不能再试；全中继 10 分钟里一共错满 [pairingGuessBudget] 次，
 // 窗口剩下的时间所有人都不能再试。输错的码对应不到具体哪个码，所以没法按码计数；10 分钟正好是一个码的有效期，
 // 这样每个码一生最多被猜 300 次左右（命中率约 0.03%），猜中了对方还得点“添加”。
 const GUESS_WINDOW_MS = 10 * 60_000, GUESSES_PER_ADDRESS = 5;
 
-function createHub({ trustProxyLoopback = false, duplicateProbeMs = 4_000, sendWake, blobs,
-  streamIdleMs = 60_000, maxConnectionsPerAddress = 64, pairingGuessBudget = 300,
-  pushRetentionMs = 30 * 24 * 3600_000, maxPushDevices = 20_000 } = {}) {
+// 离线推送：中继不保存任何推送登记。设备发来的 push.send 带着收件设备给它的凭证，
+// 中继只做限流、附上认证过的发送设备 ID，交给网关（官方部署在本进程；自建中继默认没有网关，运营者打开后转交官方网关），把结果回给发送方。
+// pushGateway = { deliver(request) → { status }, local }；local 为真时同时开放 POST /v2/push 给自建中继转交。
+const PUSH_PER_PAIR = 60, PUSH_PER_SENDER = 600, PUSH_HTTP_PER_ADDRESS = 3000, PUSH_HTTP_BODY = 16 * 1024;
+
+function createHub({ trustProxyLoopback = false, duplicateProbeMs = 4_000, pushGateway, blobs,
+  streamIdleMs = 60_000, maxConnectionsPerAddress = 64, pairingGuessBudget = 300 } = {}) {
+  const { resultOf, validRequest } = require('./push');
   const clients = new Map();
   const codes = new Map();
   const ownerCodes = new Map();
   const streams = new Map();
-  const pushTokens = new Map();
-  const pushBlockedPeers = new Map();
-  const wakeUntil = new Map();
   const rates = new Map();
-  const pushSeen = new Map();
   const connectionsByAddress = new Map();
-  const validPushToken = token => typeof token === 'string' && token.length > 0 && token.length <= 4096 && !/[\s\x00-\x1f\x7f]/.test(token);
-  const validPushBlockedPeers = ids => Array.isArray(ids) && ids.length <= 1024 && ids.every(id => typeof id === 'string' && ID.test(id));
-  // 无状态：不读写任何状态文件（stateFile 参数保留只为兼容旧调用方，忽略）。配对、联系人与信任都在设备本地。
-  // 推送令牌和屏蔽名单只存内存（设备离线后仍保留，用于唤醒），中继重启即丢失；客户端每次登记成功后自动重发。
-  // 2026-11-29（R3）：离线超过 pushRetentionMs（30 天）的不再唤醒，定时清理时删掉；条数到 maxPushDevices 时先淘汰离线最久的。
-
-  function forgetPush(deviceId) {
-    pushTokens.delete(deviceId); pushBlockedPeers.delete(deviceId); pushSeen.delete(deviceId); wakeUntil.delete(deviceId);
-  }
-  // 按最近一次在线的时间排队：Map 保持插入顺序，先删再插就排到最后。
-  function touchPush(deviceId) {
-    if (!pushTokens.has(deviceId) && !pushBlockedPeers.has(deviceId)) return;
-    pushSeen.delete(deviceId); pushSeen.set(deviceId, Date.now());
-  }
-  function makeRoomForPush(deviceId) {
-    if (pushTokens.has(deviceId) || pushBlockedPeers.has(deviceId)) return;
-    for (const id of pushSeen.keys()) {
-      if (Math.max(pushTokens.size, pushBlockedPeers.size) < maxPushDevices) return;
-      if (!clients.has(id)) forgetPush(id);
-    }
-  }
-
-  function wakeTarget(sourceId, targetId) {
-    // 离线太久的设备不再唤醒（定时清理之前也一样）。
-    if (!clients.has(targetId) && (pushSeen.get(targetId) ?? Infinity) <= Date.now() - pushRetentionMs) { forgetPush(targetId); return; }
-    // 收件方屏蔽先于限频检查，不让被屏蔽来源占用其他联系人的唤醒名额。
-    if (pushBlockedPeers.get(targetId)?.has(sourceId)) { return; }
-    const token = pushTokens.get(targetId), now = Date.now();
-    if (typeof sendWake !== 'function' || !token || wakeUntil.get(targetId) > now) { return; }
-    // 同一目标的显式唤醒和离线建流共用限频；推送结果不参与消息送达状态。
-    wakeUntil.set(targetId, now + 10_000);
-    Promise.resolve().then(() => sendWake(token)).catch(() => {});
-  }
+  // 无状态：不读写任何状态文件（stateFile 参数保留只为兼容旧调用方，忽略）。配对、联系人与信任都在设备本地；推送登记也不在中继。
 
   function send(client, message, offender = client) {
     if (client.ws.readyState !== WebSocket.OPEN) return false;
@@ -227,16 +195,36 @@ function createHub({ trustProxyLoopback = false, duplicateProbeMs = 4_000, sendW
     return trustedProxy && typeof realIP === 'string' && isIP(realIP) ? realIP : socketAddress;
   }
 
+  // 官方网关的转交入口：自建中继把 push.send 的内容 POST 过来。只回状态码，不回任何内容。
+  function handlePushHttp(req, res) {
+    if (req.method !== 'POST') { res.writeHead(405); res.end(); return; }
+    if (limited(sourceAddress(req), 'push-http', PUSH_HTTP_PER_ADDRESS)) { res.writeHead(429); res.end(); return; }
+    let size = 0; const parts = [];
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > PUSH_HTTP_BODY) { res.writeHead(413); res.end(); req.destroy(); return; }
+      parts.push(chunk);
+    });
+    req.on('end', async () => {
+      if (res.writableEnded) return;
+      let request;
+      try { request = JSON.parse(Buffer.concat(parts).toString('utf8')); } catch (_) { res.writeHead(400); res.end(); return; }
+      const { status } = await pushGateway.deliver(request).catch(() => ({ status: 503 }));
+      res.writeHead(status); res.end();
+    });
+  }
+
   const server = http.createServer((req, res) => {
     // 中继暂存（开启时）：/v2/blobs 下的上传、提交、下载与删除，见 blobs.js。
     if (blobs && blobs.handle(req, res, sourceAddress(req))) return;
+    if (req.url === '/v2/push' && pushGateway?.local) { handlePushHttp(req, res); return; }
     if (req.url !== '/health' && req.url !== '/') {
       res.writeHead(404);
       res.end('Not Found');
       return;
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', service: 'openbullet-hub', protocol: 2, features: blobs ? ['stateless', 'blobs'] : ['stateless'] }));
+    res.end(JSON.stringify({ status: 'ok', service: 'openbullet-hub', protocol: 2, features: ['stateless', ...(blobs ? ['blobs'] : []), ...(pushGateway ? ['push'] : [])] }));
   });
   const wss = new WebSocketServer({ noServer: true, maxPayload: 512 * 1024, perMessageDeflate: false });
   server.on('upgrade', (req, socket, head) => {
@@ -322,9 +310,8 @@ function createHub({ trustProxyLoopback = false, duplicateProbeMs = 4_000, sendW
         }
         client.platform = typeof message.platform === 'string' ? message.platform : 'unknown';
         clients.set(client.deviceId, client);
-        touchPush(client.deviceId);
         clearTimeout(timeout);
-        send(client, { type: 'hub.registered', deviceId: client.deviceId, status: 'ok', ...(blobs ? { blobs: blobs.capabilities() } : {}) });
+        send(client, { type: 'hub.registered', deviceId: client.deviceId, status: 'ok', ...(blobs ? { blobs: blobs.capabilities() } : {}), ...(pushGateway ? { push: true } : {}) });
         return;
       }
       if (!client.deviceId) return error(client, 'UNAUTHENTICATED', message);
@@ -347,28 +334,19 @@ function createHub({ trustProxyLoopback = false, duplicateProbeMs = 4_000, sendW
           return error(client, 'BLOB_ACCESS_DENIED', message);
         }
       }
-      if (message.type === 'push.register') {
-        if (limited(client.deviceId, 'push-register', 30)) return error(client, 'RATE_LIMITED', message);
-        const token = message.token;
-        if (token !== null && !validPushToken(token)) { return error(client, 'INVALID_PUSH_TOKEN', message); }
-        const blocked = message.blockedPeerIds === undefined ? [] : message.blockedPeerIds;
-        if (!validPushBlockedPeers(blocked)) { return error(client, 'INVALID_PUSH_BLOCKED_PEERS', message); }
-        if (token !== null || blocked.length) makeRoomForPush(client.deviceId);
-        if (token === null) { pushTokens.delete(client.deviceId); }
-        else { pushTokens.set(client.deviceId, token); }
-        if (blocked.length) { pushBlockedPeers.set(client.deviceId, new Set(blocked)); }
-        else { pushBlockedPeers.delete(client.deviceId); }
-        if (pushTokens.has(client.deviceId) || pushBlockedPeers.has(client.deviceId)) touchPush(client.deviceId);
-        else pushSeen.delete(client.deviceId);
-        return send(client, { type: 'push.registered' });
-      }
-      if (message.type === 'push.wake') {
-        const targetId = message.targetId;
-        if (typeof targetId !== 'string' || !ID.test(targetId) || targetId === client.deviceId) {
-          return error(client, 'INVALID_TARGET', message);
+      if (message.type === 'push.send') {
+        // 同一条消息会推给多台设备，回复带上请求号，客户端按它对上。
+        const reply = result => send(client, { type: 'push.sent', messageId: message.messageId, index: message.index, result,
+          ...(typeof message.requestId === 'string' ? { requestId: message.requestId } : {}) });
+        const request = { credential: message.credential, targetId: message.targetId, senderId: client.deviceId,
+          messageId: message.messageId, index: message.index, total: message.total, body: message.body };
+        if (message.targetId === client.deviceId || !validRequest(request)) return error(client, 'INVALID_PUSH', message);
+        if (!pushGateway) return reply('unavailable');
+        if (limited(client.deviceId, 'push', PUSH_PER_SENDER) || limited(`${client.deviceId}>${message.targetId}`, 'push', PUSH_PER_PAIR)) {
+          return reply('limited');
         }
-        if (limited(client.deviceId, 'wake', 60)) return error(client, 'RATE_LIMITED', message);
-        wakeTarget(client.deviceId, targetId); return;
+        pushGateway.deliver(request).then(({ status }) => reply(resultOf(status)), () => reply('unavailable'));
+        return;
       }
       if (message.type === 'pairing.createCode') {
         if (limited(client.address, 'address-create', 20) || limited(client.deviceId, 'create', 5)) return error(client, 'RATE_LIMITED', message, 'pairing.error');
@@ -423,7 +401,7 @@ function createHub({ trustProxyLoopback = false, duplicateProbeMs = 4_000, sendW
         if (streams.has(streamId)) return error(client, 'STREAM_EXISTS', message, 'stream.error');
         const other = clients.get(targetId);
         if (!other || other.ws.readyState !== WebSocket.OPEN) {
-          wakeTarget(client.deviceId, targetId); return error(client, 'PEER_OFFLINE', message, 'stream.error');
+          return error(client, 'PEER_OFFLINE', message, 'stream.error');
         }
         const counts = streamCounts(client, other);
         if (counts.outbound >= OUTBOUND_STREAMS || counts.direction >= STREAMS_PER_DIRECTION || counts.inbound >= INBOUND_STREAMS ||
@@ -468,7 +446,6 @@ function createHub({ trustProxyLoopback = false, duplicateProbeMs = 4_000, sendW
       if (client.deviceId && clients.get(client.deviceId) === client) {
         clients.delete(client.deviceId);
         removeCode(client.deviceId);
-        touchPush(client.deviceId);
       }
       for (const streamId of client.streams) closeStream(streamId, client);
     });
@@ -485,12 +462,7 @@ function createHub({ trustProxyLoopback = false, duplicateProbeMs = 4_000, sendW
     const now = Date.now();
     for (const info of codes.values()) if (info.expiresAt <= now) removeCode(info.deviceId);
     for (const [key, rate] of rates) if (rate.until <= now) rates.delete(key);
-    for (const [id, until] of wakeUntil) if (until <= now) wakeUntil.delete(id);
     for (const [key, entry] of guessFailures) if (entry.until <= now) guessFailures.delete(key);
-    for (const [id, seen] of pushSeen) {
-      if (seen > now - pushRetentionMs) break; // 按时间排好了，后面的都更新。
-      if (!clients.has(id)) forgetPush(id);
-    }
   }, 30_000);
   heartbeat.unref();
   // 空闲的流：两个方向都没有数据、额度或结束帧往来超过 streamIdleMs 就关掉，通知两端。应用自己的会话每 10 秒一次心跳，
@@ -519,9 +491,9 @@ if (require.main === module) {
   const trustProxyLoopback = process.env.HUB_TRUST_PROXY_LOOPBACK === '1';
   const perAddress = Number(process.env.HUB_MAX_CONNECTIONS_PER_ADDRESS);
   const maxConnectionsPerAddress = Number.isInteger(perAddress) && perAddress > 0 ? perAddress : undefined;
-  const projectId = process.env.OPENBULLET_FCM_PROJECT_ID, credentialFile = process.env.OPENBULLET_FCM_CREDENTIALS;
-  const sendWake = projectId && credentialFile ? require('./fcm').createFcmSender({ projectId, credentialFile }) : undefined;
+  const pushGateway = require('./push').pushGatewayFromEnv();
   const blobs = require('./blobs').blobStoreFromEnv();
-  createHub({ trustProxyLoopback, sendWake, blobs, maxConnectionsPerAddress }).listen(port, host, () =>
-    console.log(`Pullet Hub protocol 2 listening on ${host}:${port}${blobs ? ' (blob storage on)' : ''}`));
+  const notes = [blobs && 'blob storage on', pushGateway && (pushGateway.local ? 'push gateway on' : 'push via gateway')].filter(Boolean);
+  createHub({ trustProxyLoopback, pushGateway, blobs, maxConnectionsPerAddress }).listen(port, host, () =>
+    console.log(`Pullet Hub protocol 2 listening on ${host}:${port}${notes.length ? ` (${notes.join(', ')})` : ''}`));
 }

@@ -8,7 +8,8 @@ run yourself. It forwards encrypted bytes between devices and cannot read them.
 
 - **Stateless by default.** Nothing is written to disk, and a restart clears everything it held in memory. The one
   exception is optional file storage for group files, which you turn on yourself (section 7).
-- **Small.** Two files of server code (`blobs.js` is the optional file storage), one dependency (`ws`).
+- **Small.** A few files of server code (`blobs.js` is the optional file storage, `push.js` passes on offline pushes, `fcm.js`
+  and `push-crypto.js` are used only by the official push service), one dependency (`ws`).
 - **MIT licensed.** Run it, change it, share it.
 
 ## Contents
@@ -38,12 +39,11 @@ keys to read them.
 | File names | Which devices connect to each other |
 | | Whether a device is online, and its IP address while connected |
 | | Who sends to whom, when, and how many bytes |
-| | Push tokens, if push wake-up is set up (section 7) |
+| | With offline push forwarding on (section 7): who pushes to whom, when, and in how many parts; the push and the phone's push token are encrypted |
 
 It writes nothing to disk and logs a single line when it starts. While it runs, memory holds only what it needs to
-connect devices: the connected devices, pairing codes (gone after 10 minutes), rate-limit counters, and push tokens and
-block lists if push wake-up is in use (kept while a device is offline so it can be woken, and dropped after 30 days
-offline). You are the operator, so the metadata on the right passes through a server you
+connect devices: the connected devices, pairing codes (gone after 10 minutes) and rate-limit counters. With offline push
+forwarding on, each push passes straight through (section 7). You are the operator, so the metadata on the right passes through a server you
 control. If you turn on file storage (section 7), it also keeps group files that were encrypted on the sending device,
 until they expire; it can't read them.
 
@@ -174,7 +174,7 @@ Settings are environment variables, set as `Environment=` lines in the service f
 | `PORT` | `9000` | Port to listen on. |
 | `HUB_TRUST_PROXY_LOOPBACK` | off | `1` takes the client address from `X-Real-IP` on connections from `127.0.0.1` or `::1`. Needed behind a proxy on the same machine. |
 | `HUB_MAX_CONNECTIONS_PER_ADDRESS` | `64` | Connections allowed at once from one client address. A computer uses one for the app and one for each AI assistant, and many phones can share one address behind a mobile carrier's NAT, so don't set it low. |
-| `OPENBULLET_FCM_PROJECT_ID`, `OPENBULLET_FCM_CREDENTIALS` | unset | Wake Android devices through Firebase Cloud Messaging. This only works for app builds made with the same Firebase project; the official Pullet apps can't be woken by a self-hosted relay. Leave both unset. |
+| `HUB_PUSH_GATEWAY` | off | `on` passes offline pushes to the Pullet push service (see below). Any other value that isn't an `http(s)://` address keeps it off. |
 
 The memory limits are in the service file: `--max-old-space-size` (JavaScript heap, MB) in `ExecStart`, and `MemoryMax`.
 
@@ -250,6 +250,26 @@ relay rebuilds its index from the directory.
 - Disk use and compliance are your responsibility as operator. The files are end-to-end encrypted; you can't and don't
   need to look inside.
 
+### Offline push (optional)
+
+Off unless you set `HUB_PUSH_GATEWAY=on`. A phone that turns on Offline push in the app gives its contacts an encrypted
+push credential. When a device messages that phone while it's offline, it asks its relay to push the message. Pushing to
+the Pullet app needs the developer's Apple and Google keys, which can't be in this repository, so the relay hands the push
+to the Pullet push service at `https://openbullet-sg.duckdns.org/v2/push`, which passes it to Apple or Google.
+
+- The message is encrypted on the sending device for the receiving phone. The relay, the push service, Apple and Google
+  can't read it. The credential is encrypted for the push service, so the relay never sees the phone's push token.
+- The push service sees the receiving phone's push token and app, both device IDs, the message ID and part number, the
+  time and your relay's address. It writes nothing to disk and keeps no logs.
+- While it's off, devices on your relay can't push to offline phones, and the app shows "Relay doesn't push". Phones can
+  still get pushes sent through other relays.
+- The proxy needs no new route: the relay only makes outgoing HTTPS requests. `/health` lists `"push"` in `features`
+  while it's on.
+
+```ini
+Environment=HUB_PUSH_GATEWAY=on
+```
+
 ## 8. Day-to-day operation
 
 ```bash
@@ -313,7 +333,7 @@ These are fixed in `index.js`.
 | Registration | must finish within 10 seconds of connecting |
 | Heartbeat | ping every 30 seconds; a device that registers again replaces its old connection if the old one doesn't answer within 4 seconds |
 | Profiles | name up to 20 characters, avatar up to 256 KiB |
-| Push wake-up | 60 per minute per device, one per target every 10 seconds; registering a token 30 times per minute per device; tokens of devices offline for 30 days are dropped, and at most 20,000 devices are kept (the one offline longest goes first) |
+| Offline push | 600 `push.send` per minute per device, 60 per minute from one device to another; the push service takes 120 pushes per minute per phone and 3000 per minute per relay address |
 
 Streams are counted by who opened them so that strangers can only use up a device's incoming share: even then, the device
 can still reach its contacts by connecting out. A pair of devices normally needs at most one stream for the session and
@@ -358,7 +378,7 @@ service file.
 ## 11. How it works
 
 - `GET /health` returns `{"status":"ok","service":"openbullet-hub","protocol":2,"features":["stateless"]}`, with
-  `"blobs"` added to `features` while file storage is on.
+  `"blobs"` added to `features` while file storage is on and `"push"` while offline push forwarding is on.
 - `/v2/hub` is a WebSocket. A device answers the relay's challenge by signing it with its Ed25519 key; its device ID is
   the SHA-256 of that public key. After that the relay hands out and redeems pairing codes, reports which devices are
   online, and forwards stream bytes with credit-based flow control.
@@ -367,8 +387,10 @@ service file.
 
 - With file storage on, `/v2/blobs` takes encrypted uploads in chunks from registered devices, commits them, serves
   them to holders of a download token and deletes them when they expire (`blobs.js`).
+- With offline push forwarding on, a `push.send` from a registered device is checked, rate-limited and handed to the
+  push service with the sender's device ID; the result goes back to the sender (`push.js`).
 
-`index.js`, `blobs.js` and the tests in `test/` are the reference for the protocol.
+`index.js`, `blobs.js`, `push.js` and the tests in `test/` are the reference for the protocol.
 
 ## 12. Security and license
 
