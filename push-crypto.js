@@ -83,33 +83,34 @@ function padChunk(compressed) {
 const SPLIT_MARGIN = 64;
 // 每段最多多少个 UTF-16 码元（与 Dart 的 PushCrypto.maxPartChars 一致）：高度重复的文字压缩后很小，不设上限一片能装下几十万字。
 const MAX_PART_CHARS = 16384;
+// 每次只切一个窗口（最多两段长）：一段装不下超过 MAX_PART_CHARS 个字素簇，整段文字一次切开在旧版 Node 上会耗尽内存。
 function splitText(head, text, budget = CHUNK_PLAIN - 2 - SPLIT_MARGIN) {
-  const graphemes = [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text)].map(s => s.segment);
+  const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  const fits = part => part.length <= MAX_PART_CHARS && packChunk({ ...head, truncated: true }, part).length <= budget;
   const parts = [];
-  let start = 0;
-  while (start < graphemes.length && parts.length < MAX_CHUNKS) {
+  let pos = 0;
+  while (pos < text.length && parts.length < MAX_CHUNKS) {
+    const end = Math.min(text.length, pos + 2 * MAX_PART_CHARS);
+    const graphemes = [...segmenter.segment(text.slice(pos, end))].map(s => s.segment);
+    // 窗口末尾的字素簇可能被截断，留到下一个窗口；只剩一个时它本身就超长，下面按码点拆。
+    if (end < text.length && graphemes.length > 1) graphemes.pop();
     // 单个字素簇（大量组合符）一片装不下或超过段长上限：只把它拆成码点，正常文字不受影响。
-    const cluster = graphemes[start];
-    if ([...cluster].length > 1 &&
-        (cluster.length > MAX_PART_CHARS || packChunk({ ...head, truncated: true }, cluster).length > budget)) {
-      const points = [...cluster];
-      const rest = graphemes.slice(start + 1);
-      graphemes.length = start;
-      for (const point of points) graphemes.push(point);
-      for (const item of rest) graphemes.push(item);
+    const cluster = graphemes[0];
+    if ([...cluster].length > 1 && (end < text.length && graphemes.length === 1 || !fits(cluster))) {
+      graphemes.splice(0, 1, ...cluster);
     }
-    let low = start + 1, high = graphemes.length, best = start + 1;
+    let low = 1, high = graphemes.length, best = 1;
     while (low <= high) {
       const mid = (low + high) >> 1;
-      const part = graphemes.slice(start, mid).join('');
-      if (part.length <= MAX_PART_CHARS && packChunk({ ...head, truncated: true }, part).length <= budget) { best = mid; low = mid + 1; }
+      if (fits(graphemes.slice(0, mid).join(''))) { best = mid; low = mid + 1; }
       else high = mid - 1;
     }
-    parts.push(graphemes.slice(start, best).join(''));
-    start = best;
+    const part = graphemes.slice(0, best).join('');
+    parts.push(part);
+    pos += part.length;
   }
   if (parts.length === 0) parts.push('');
-  return { parts, truncated: start < graphemes.length };
+  return { parts, truncated: pos < text.length };
 }
 
 module.exports = {
